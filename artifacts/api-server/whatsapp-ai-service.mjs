@@ -11,7 +11,7 @@
  * - Base de conhecimento rica sobre o CorpFlats (Wi-Fi, garagem, café, horários, localização, comodidades)
  */
 
-import { cleanWhatsAppPhone, DEFAULT_TEST_ALLOWED_PHONES, isFaqApplicableToClient, matchClientPhone, generateStaticPixPayload, linkOperatorResponseToPendingFaq, captureOperatorResponseForFaq, isDeveloperPhone, isOwnHotelWhatsAppPhone, isBotMessage, DEVELOPER_PHONES, doesReservationMatchPhone, findAllReservationsByPhone, findReservationByPhone, isBuildingReceptionPhone, sanitizeWhatsAppSenderName, formatPhoneDisplay, evaluateZapiChannelPolicy, ensureZapiChannels, getReservationRecipients, triggerImmediateWhatsApp, formatReservationChannelLabel, resolveReservationGuestCount, computeCardAmountFromPix, evaluateFlatCheckinReadiness, hasGuestAlreadyReviewedOnGoogle } from "./zapi-service.mjs";
+import { cleanWhatsAppPhone, DEFAULT_TEST_ALLOWED_PHONES, isFaqApplicableToClient, matchClientPhone, generateStaticPixPayload, linkOperatorResponseToPendingFaq, captureOperatorResponseForFaq, isDeveloperPhone, isOwnHotelWhatsAppPhone, isBotMessage, DEVELOPER_PHONES, doesReservationMatchPhone, findAllReservationsByPhone, findReservationByPhone, isBuildingReceptionPhone, sanitizeWhatsAppSenderName, formatPhoneDisplay, evaluateZapiChannelPolicy, ensureZapiChannels, getReservationRecipients, triggerImmediateWhatsApp, scheduleUpcomingReservationTriggers, formatReservationChannelLabel, resolveReservationGuestCount, computeCardAmountFromPix, evaluateFlatCheckinReadiness, hasGuestAlreadyReviewedOnGoogle } from "./zapi-service.mjs";
 import {
   buildOfficialNfseDraftForReservation as _rawBuildOfficialNfseDraftForReservation,
   resolveReservationFiscalValue
@@ -34,9 +34,12 @@ import {
 } from "./gemini-interactions-client.mjs";
 import {
   DEFAULT_RESERVATION_ASSISTANT_CONFIG,
+  DEFAULT_ISOLATED_SOFIA_MODULES,
   RESERVATION_ASSISTANT_ALLOWED_TOOLS,
   getReservationAssistantConfig,
   updateReservationAssistantConfig,
+  getIsolatedSofiaModulesConfig,
+  updateIsolatedSofiaModulesConfig,
   buildSafeFlatsKnowledgeBlock,
   resolveCrmFixedTariffForContact,
   evaluateReservationAssistantGate,
@@ -45,9 +48,12 @@ import {
 
 export {
   DEFAULT_RESERVATION_ASSISTANT_CONFIG,
+  DEFAULT_ISOLATED_SOFIA_MODULES,
   RESERVATION_ASSISTANT_ALLOWED_TOOLS,
   getReservationAssistantConfig,
-  updateReservationAssistantConfig
+  updateReservationAssistantConfig,
+  getIsolatedSofiaModulesConfig,
+  updateIsolatedSofiaModulesConfig
 };
 
 function buildOfficialNfseDraftForReservation(db, options = {}) {
@@ -388,8 +394,8 @@ RACIOCÍNIO E DIRETRIZES DE CONVERSAÇÃO:
 5. Cotações, Tarifas e Valores de Diárias (Distinção entre Preço e Logística de Café):
 - Quando o hóspede ou cliente perguntar sobre preço, diárias, quanto custa, quanto tá, valores ou cotação (ex: "quanto tá a diária? 1 pessoa com café", "qual o valor da diária com café?", "quanto custa a diária?"):
   * Trate isso ESTRITAMENTE como consulta de COTAÇÃO/TARIFA, NUNCA como uma dúvida operacional sobre entrega de bandeja de café!
-  * Apresente os valores das diárias de forma clara, acolhedora e objetiva (ex: diária direta a partir de R$ 237,00 sem café (+ taxa única de limpeza de R$ 70,00); com café da manhã no quarto por apenas R$ 35,00/pessoa adicional, totalizando a partir de R$ 272,00 para 1 pessoa, com o grande benefício de ISENÇÃO TOTAL da taxa de limpeza!).
-  * Pergunte para quais datas (entrada e saída) a pessoa deseja se hospedar para consultar a disponibilidade e fornecer o orçamento exato.
+  * Consulte sempre valores em tempo real pela ferramenta \`calcular_orcamento\` (respeitando mapa dinâmico de tarifas e Tarifas Fixas do CRM). NUNCA chute tabela fixa antiga (como R$ 237) e NUNCA mencione "isenção de taxa de limpeza" ou "acréscimo no cartão".
+  * Pergunte apenas os itens que faltam (datas de entrada/saída, 1 ou 2 pessoas, com ou sem café e, se forem 2 pessoas, cama Queen ou 2 camas de solteiro — NUNCA pergunte proativamente por "cama Queen inteira").
 5.1. Solicitação de Reserva e Regra Anti-Repetição de Cotação:
 - Quando o hóspede solicitar reserva ("reserva pra mim por favor", "quero reservar", "faz uma reserva", "como faço para reservar?", "quero fechar"):
   * Se a cotação/tabela de diárias já foi informada anteriormente ou se o hóspede ainda não especificou as datas de estadia: NUNCA repita a tabela de preços!
@@ -520,12 +526,19 @@ export function getWhatsAppAiConfig(db) {
 - NUNCA envie lembrete cobrando saída até 12:00h e NUNCA envie link de check-out (/checkout/...) nem de pré-check-in.
 - Se o hóspede enviar apenas uma saudação ('olá', 'bom dia', 'oi'), responda apenas com a saudação acolhedora pelo nome e pergunte como pode ajudar hoje, mantendo o histórico em memória silenciosa.`;
       }
+      // Higieniza instrução legada com tabela fixa R$ 237 / isenção de limpeza caso ainda exista no prompt salvo
+      if (current.systemPrompt.includes("ISENÇÃO TOTAL da taxa de limpeza") || current.systemPrompt.includes("R$ 237,00")) {
+        current.systemPrompt = current.systemPrompt.replace(
+          /\* Apresente os valores das diárias[^\n]*R\$ 237,00[^\n]*/g,
+          `* Consulte sempre valores em tempo real via \`calcular_orcamento\` (respeitando mapa de tarifas dinâmico e Tarifas Fixas do CRM). NUNCA cite tabela fixa antiga nem mencione "isenção de taxa de limpeza".`
+        );
+      }
       if (!current.systemPrompt.includes("Cotações, Tarifas e Valores de Diárias")) {
         current.systemPrompt = current.systemPrompt + `\n\n5. Cotações, Tarifas e Valores de Diárias (Distinção entre Preço e Logística de Café):
-- Quando o hóspede ou cliente perguntar sobre preço, diárias, quanto custa, quanto tá, valores ou cotação (ex: "quanto tá a diária? 1 pessoa com café", "qual o valor da diária com café?", "quanto custa a diária?"):
+- Quando o hóspede ou cliente perguntar sobre preço, diárias, quanto custa, quanto tá, valores ou cotação:
   * Trate isso ESTRITAMENTE como consulta de COTAÇÃO/TARIFA, NUNCA como uma dúvida operacional sobre entrega de bandeja de café!
-  * Apresente os valores das diárias de forma clara, acolhedora e objetiva (ex: diária direta a partir de R$ 237,00 sem café (+ taxa única de limpeza de R$ 70,00); com café da manhã no quarto por apenas R$ 35,00/pessoa adicional, totalizando a partir de R$ 272,00 para 1 pessoa, com o grande benefício de ISENÇÃO TOTAL da taxa de limpeza!).
-  * Pergunte para quais datas (entrada e saída) a pessoa deseja se hospedar para consultar a disponibilidade e fornecer o orçamento exato.`;
+  * Consulte sempre valores em tempo real pela ferramenta \`calcular_orcamento\` (respeitando mapa dinâmico e Tarifas Fixas do CRM). NUNCA cite tabela fixa antiga nem mencione "isenção de taxa de limpeza".
+  * Pergunte para quais datas (entrada e saída), quantas pessoas (1 ou 2), com ou sem café e (se forem 2 pessoas) cama Queen ou 2 camas de solteiro.`;
       }
       if (!current.systemPrompt.includes("Solicitação de Reserva e Regra Anti-Repetição de Cotação") && !current.systemPrompt.includes("5.1. Solicitação de Reserva")) {
         current.systemPrompt = current.systemPrompt + `\n\n5.1. Solicitação de Reserva e Regra Anti-Repetição de Cotação:
@@ -2687,8 +2700,16 @@ export function findAlternateFlatForGuest(db, candidateRes, excludeFlatNumbers =
  */
 export function handleReallocateReservationFlat(db, args = {}) {
   const targetFlatIdentifier = String(args.targetFlatNumber || args.targetFlatId || args.targetFlat || "").trim();
-  const resIdentifier = String(args.reservationId || args.reservationCode || args.code || args.id || "").trim();
-  const phone = args.phone || args.guestPhone;
+  const resIdentifier = String(
+    args.reservationId ||
+    args.reservationCode ||
+    args.code ||
+    args.id ||
+    args.guestContext?.reservationId ||
+    args.guestContext?.reservationCode ||
+    ""
+  ).trim();
+  const phone = args.phone || args.guestPhone || args.requesterPhone;
   const guestName = args.guestName;
   const currentFlat = args.currentFlatNumber || args.currentFlat;
 
@@ -2710,8 +2731,27 @@ export function handleReallocateReservationFlat(db, args = {}) {
     };
   }
 
-  // Localiza a reserva do solicitante (Res A)
+  // Localiza a reserva do solicitante (Res A) priorizando estadias ativas/futuras
   const reservations = db?.reservations || [];
+  const todayStr = getBrasiliaDateParts().todayStr;
+  const isActiveOrFutureRes = (r) =>
+    r &&
+    r.status !== "cancelada" &&
+    r.status !== "cancelled" &&
+    r.status !== "expirada" &&
+    r.status !== "expired" &&
+    r.status !== "checkout_realizado" &&
+    r.status !== "checked_out" &&
+    !r.isRoomMoveHistoricalSegment;
+  const pickBestReservationMatch = (list) => {
+    if (!Array.isArray(list) || list.length === 0) return null;
+    const upcoming = list
+      .filter((r) => String(r.checkoutDate || r.checkinDate || "") >= todayStr)
+      .sort((a, b) => String(a.checkinDate || "").localeCompare(String(b.checkinDate || "")));
+    if (upcoming.length > 0) return upcoming[0];
+    return [...list].sort((a, b) => String(b.checkinDate || "").localeCompare(String(a.checkinDate || "")))[0];
+  };
+
   let resA = null;
 
   if (resIdentifier) {
@@ -2720,24 +2760,30 @@ export function handleReallocateReservationFlat(db, args = {}) {
 
   if (!resA && phone) {
     const cleanP = cleanWhatsAppPhone(phone);
-    resA = reservations.find(r =>
-      r.status !== "cancelada" && r.status !== "expirada" &&
-      matchClientPhone(r.guestPhone || r.phone, cleanP)
+    resA = pickBestReservationMatch(
+      reservations.filter(r =>
+        isActiveOrFutureRes(r) &&
+        matchClientPhone(r.guestPhone || r.phone, cleanP)
+      )
     );
   }
 
   if (!resA && currentFlat) {
-    resA = reservations.find(r =>
-      r.status !== "cancelada" && r.status !== "expirada" &&
-      (String(r.flatNumber) === String(currentFlat) || String(r.flatId) === String(currentFlat))
+    resA = pickBestReservationMatch(
+      reservations.filter(r =>
+        isActiveOrFutureRes(r) &&
+        (String(r.flatNumber) === String(currentFlat) || String(r.flatId) === String(currentFlat))
+      )
     );
   }
 
   if (!resA && guestName) {
     const gNorm = guestName.toLowerCase().trim();
-    resA = reservations.find(r =>
-      r.status !== "cancelada" && r.status !== "expirada" &&
-      r.guestName && r.guestName.toLowerCase().trim().includes(gNorm)
+    resA = pickBestReservationMatch(
+      reservations.filter(r =>
+        isActiveOrFutureRes(r) &&
+        r.guestName && r.guestName.toLowerCase().trim().includes(gNorm)
+      )
     );
   }
 
@@ -2924,9 +2970,30 @@ export function handleReallocateReservationFlat(db, args = {}) {
     }
   }
 
+  // Atualiza imediatamente a fila agendada da régua WhatsApp para refletir o novo flat
+  if (typeof scheduleUpcomingReservationTriggers === "function") {
+    try {
+      scheduleUpcomingReservationTriggers(db, args.saveDatabase);
+    } catch (_) {}
+  }
+
+  const preCheckinAlreadyDone = Boolean(
+    resA.preCheckinCompleted ||
+    resA.preCheckinCompletedAt ||
+    resA.fnrhCompleted ||
+    (Array.isArray(resA.guests) && resA.guests[0]?.preCheckinCompleted)
+  );
+
   const successMsg = lastDisplacedInfo
     ? `Flat remanejado com sucesso para ${targetFlat.number}! O hóspede ${lastDisplacedInfo.guestName} foi realocado com sucesso para o Flat ${lastDisplacedInfo.newFlat}.`
     : `Flat remanejado com sucesso para ${targetFlat.number}!`;
+
+  const instrucaoRealloc =
+    `${successMsg} A reserva existente *${resA.code || resA.id}* (${resA.checkinDate} a ${resA.checkoutDate}) foi atualizada do Flat ${oldFlatNumber} para o *Flat ${targetFlat.number}*. ` +
+    `Confirme a alteração de forma calorosa e direta. NÃO abra fluxo de nova reserva e NÃO pergunte quantidade de hóspedes, café da manhã ou configuração de cama (a reserva já está confirmada).` +
+    (preCheckinAlreadyDone
+      ? ` IMPORTANTE: O Pré-Check-in Digital desta reserva JÁ ESTÁ CONCLUÍDO — NÃO peça nem sugira ao hóspede fazer ou adiantar o pré-check-in novamente.`
+      : "");
 
   return {
     success: true,
@@ -2936,9 +3003,12 @@ export function handleReallocateReservationFlat(db, args = {}) {
     guestName: resA.guestName,
     previousFlat: oldFlatNumber,
     newFlat: String(targetFlat.number),
+    preCheckinCompleted: preCheckinAlreadyDone,
     displacedReservation: lastDisplacedInfo,
     displacedCount: plannedDisplacements.length,
-    message: successMsg
+    message: successMsg,
+    instrucao_para_ia: instrucaoRealloc,
+    instrucao_resposta_ia: instrucaoRealloc
   };
 }
 
@@ -7093,16 +7163,9 @@ export function applyAntiRepetitionGuard({
         resultText = ret(`Olá${name}! Com certeza podemos providenciar a sua reserva! 🏨✨ No momento, a realização de novas reservas diretas está sendo concluída pela nossa equipe da recepção. Já registrei o seu interesse e um atendente continuará o seu atendimento por aqui em instantes! Para adiantarmos, você poderia me informar as datas desejadas de entrada e saída e quantas pessoas serão? 🛎️`);
       }
     } else if (!convState.hasDates) {
-      if (lastBotAskedDates) {
-        resultText = ret(`Olá${name}! Eu realmente quero te ajudar com a sua reserva! 😊 Só preciso que você me passe o período desejado (dia de entrada e saída) e quantas pessoas serão, pois sem essas informações eu não consigo consultar os flats disponíveis nem emitir a reserva para você! 🏨✨`);
-      } else {
-        const stepResult = executeConversationalBookingStep({ messageText: queryText, history, guestContext, db });
-        resultText = stepResult.replyText;
-      }
+      resultText = ret(`Olá${name}! Para eu consultar a disponibilidade real e te passar o valor exato, pode me informar as datas de entrada e saída, quantas pessoas (1 ou 2), com ou sem café e (se forem 2 pessoas) cama Queen ou 2 camas de solteiro? 🏨✨`);
     } else {
-      // Possui datas: executa as ferramentas reais do sistema para avançar a conversa!
-      const stepResult = executeConversationalBookingStep({ messageText: queryText, history, guestContext, db });
-      resultText = stepResult.replyText;
+      resultText = ret(`Olá${name}! Já anotei suas datas (*${convState.displayCheckIn} a ${convState.displayCheckOut}*). Me confirme apenas quantas pessoas (1 ou 2), se prefere com ou sem café da manhã e (para 2 pessoas) cama Queen ou 2 camas de solteiro para eu concluir o orçamento! 🏨✨`);
     }
   } else {
     // Caso 2: Resposta duplicada de cotação / diárias
@@ -7110,8 +7173,7 @@ export function applyAntiRepetitionGuard({
       /no canal direto da corpflats|nossas diárias para flats executivos|qual período você pretende se hospedar/i.test(candidateText);
     if (isQuoteCandidate) {
       if (convState.hasDates && db) {
-        const stepResult = executeConversationalBookingStep({ messageText: queryText, history, guestContext, db });
-        resultText = stepResult.replyText;
+        resultText = ret(`Olá${name}! Com suas datas (*${convState.displayCheckIn} a ${convState.displayCheckOut}*), me confirme apenas quantas pessoas (1 ou 2), se prefere com ou sem café da manhã e (para 2 pessoas) cama Queen ou 2 camas de solteiro para eu te passar o valor exato! 🏨✨`);
       } else if (lastBotAskedDates) {
         resultText = ret(`Olá${name}! Como te passei os valores logo acima, me informe as datas de entrada e saída e o número de pessoas para que eu possa verificar a disponibilidade e reservar o flat para você! 🏨✨`);
       } else {
@@ -7707,65 +7769,18 @@ export function validateAndRefineResponse({
     (guestContext?.reservation && isReservationCheckoutCompleted(guestContext.reservation, db, guestContext?.phone, effectiveHistory))
   );
 
-  // Regra 1: Validação Crítica de Cotação / Preço vs Regras Operacionais (Ex: Café da Manhã)
-  if (analysis.type === "PRICING_QUOTE") {
-    const isHandoverMessage = /transferindo|pausad[ao]s|manuten[cç][aã]o|atendimento\s+humano|equipe\s+humana/i.test(replyText);
-    const hasPriceIndicator = /\b(?:r\$|\d+,\d{2}|\d+\s*reais)\b/i.test(replyText);
-    const hasOnlyBreakfastLogistics = /servido\s+em\s+bandeja|das\s+05:00|portal\s+\/cafe|agendamento\s+at[eé]\s+a\s+v[eé]spera/i.test(replyText) && !hasPriceIndicator;
-    const candidateHasSpecificDateQuote = Boolean(convState.currentMessageHasDates && (/datas\s+informadas/i.test(replyText) || (convState.displayCheckIn && replyText.includes(convState.displayCheckIn))));
-    const candidateIsFullQuote = !candidateHasSpecificDateQuote && (
-      hasRecentlySentPricingQuote([{ fromMe: true, text: replyText }]) ||
-      /no canal direto da corpflats|nossas diárias para flats executivos/i.test(replyText)
-    );
-
-    if (!isHandoverMessage && convState.currentMessageHasDates && db && !candidateHasSpecificDateQuote) {
-      const stepResult = executeConversationalBookingStep({
-        messageText: queryText,
-        history: effectiveHistory,
-        guestContext,
-        db,
-        aiConfig
-      });
-      if (stepResult.handled && stepResult.replyText) {
-        replyText = stepResult.replyText;
-      }
-    } else if (hasRecentlySentPricingQuote(effectiveHistory) && (candidateIsFullQuote || !hasPriceIndicator || hasOnlyBreakfastLogistics)) {
-      const pricing = handleGetPricingInfo(db, {
-        guests: /\b(?:2|duas)\s+pessoas|\bcasal\b/i.test(queryText) ? 2 : 1,
-        withBreakfast: /\b(?:com\s+caf[eé]|incluso\s+caf[eé])/i.test(queryText)
-      });
-      console.log(`[Semantic Critique] Cotação já enviada recentemente para "${queryText}". Evitando reenvio do banner de diárias.`);
-      replyText = ret(`Olá${name}! Como mencionei acima, nossas diárias são a partir de *R$ ${pricing.baseRateWithoutBreakfast},00* sem café ou *R$ ${pricing.rateWithBreakfastFor1},00* com café no quarto (isenção da taxa de limpeza). Me informando as datas desejadas de check-in e check-out e quantas pessoas serão, verifico a disponibilidade exata agora mesmo! 🏨✨`);
-    } else if (!isHandoverMessage && (!hasPriceIndicator || hasOnlyBreakfastLogistics)) {
-      const pricing = handleGetPricingInfo(db, {
-        guests: /\b(?:2|duas)\s+pessoas|\bcasal\b/i.test(queryText) ? 2 : 1,
-        withBreakfast: /\b(?:com\s+caf[eé]|incluso\s+caf[eé])/i.test(queryText)
-      });
-      console.log(`[Semantic Critique] Mismatch detectado para query de preço ("${queryText}"). Substituindo resposta por valores oficiais do sistema.`);
-      const isCouple = /\b(?:2|duas)\s+pessoas|\bcasal\b/i.test(queryText);
-      const withBreakfast = /\b(?:com\s+caf[eé]|incluso\s+caf[eé])/i.test(queryText);
-      const withoutBreakfast = /\b(?:sem\s+caf[eé])/i.test(queryText);
-
-      if (withBreakfast) {
-        const rate = isCouple ? pricing.rateWithBreakfastFor2 : pricing.rateWithBreakfastFor1;
-        replyText = ret(`Olá${name}! ✨ No canal direto da CorpFlats, a diária para *${isCouple ? "2 pessoas (casal)" : "1 pessoa"} com café da manhã* servido no quarto fica a partir de *R$ ${rate},00* (e você ainda conta com o benefício exclusivo de *isenção total da taxa de limpeza*!).\n\nSe preferir a opção sem café, a diária fica a partir de *R$ ${pricing.baseRateWithoutBreakfast},00* (+ taxa única de limpeza de R$ ${pricing.cleaningFeeStandard},00 por estadia).\n\nPara quais datas você gostaria da reserva? Me informando a entrada e saída, já verifico a disponibilidade e passo todos os detalhes! 🏨`);
-      } else if (withoutBreakfast) {
-        const rateWithBf = isCouple ? pricing.rateWithBreakfastFor2 : pricing.rateWithBreakfastFor1;
-        replyText = ret(`Olá${name}! ✨ No canal direto da CorpFlats, a diária para *${isCouple ? "2 pessoas (casal)" : "1 pessoa"} sem café* fica a partir de *R$ ${pricing.baseRateWithoutBreakfast},00* (+ taxa única de limpeza de R$ ${pricing.cleaningFeeStandard},00 por estadia).\n\n• *Opção com café no quarto:* a partir de *R$ ${rateWithBf},00 / diária* (com *isenção total da taxa de limpeza*!).\n\nPara quais datas você deseja a hospedagem? Me informe a data de entrada e saída que consulto a disponibilidade! 🏨`);
-      } else {
-        replyText = ret(`Olá${name}! ✨ No canal direto da CorpFlats, nossas diárias para flats executivos completos são a partir de:\n\n• *Sem café:* a partir de *R$ ${pricing.baseRateWithoutBreakfast},00 / diária* (+ taxa única de limpeza de R$ ${pricing.cleaningFeeStandard},00 por estadia)\n• *Com café da manhã no quarto:* a partir de *R$ ${pricing.rateWithBreakfastFor1},00 / diária* (1 pessoa) ou *R$ ${pricing.rateWithBreakfastFor2},00 / diária* (casal), com *isenção total da taxa de limpeza*! 🥐☕\n\nQual período você pretende se hospedar e para quantas pessoas? Me informando as datas de entrada e saída, já verifico a disponibilidade em tempo real para você! 🏨`);
-      }
-    }
-  }
-
-  // Regra 1.5: Validação Crítica de Solicitação de Reserva (RESERVATION_REQUEST)
+  // Regra 1 & 1.5: Orquestrador legado `executeConversationalBookingStep` aposentado!
+  // Cotações e pré-reservas pertencem 100% ao Tool Calling + Assistente de Reservas (Sofia Reservas),
+  // nunca mais sobrescrevendo respostas com tabela hardcoded de R$ 237 / isenção de limpeza / hold fixo 30min.
   if (analysis.type === "RESERVATION_REQUEST") {
     const botSettings = getBotActionsSettings(db);
-    const canAutoReserve = botSettings.apiActionsEnabled !== false && (
-      botSettings.allowedActions.createPreReservation !== false ||
-      botSettings.allowedActions.commitReservation !== false
+    const resAssistEnabled = Boolean(getReservationAssistantConfig(db)?.enabled);
+    const canAutoReserve = resAssistEnabled || (
+      botSettings.apiActionsEnabled !== false && (
+        botSettings.allowedActions.createPreReservation !== false ||
+        botSettings.allowedActions.commitReservation !== false
+      )
     );
-
     if (!canAutoReserve) {
       missingDataOrCapability = true;
       shouldHandover = true;
@@ -7783,60 +7798,6 @@ export function validateAndRefineResponse({
         saveDatabase,
         createNotification
       });
-
-      const stepResult = executeConversationalBookingStep({
-        messageText: queryText,
-        history: effectiveHistory,
-        guestContext,
-        db,
-        aiConfig
-      });
-      replyText = stepResult.replyText;
-    } else {
-      const candidateHasPreReservation = /\bcf-\d+\b/i.test(replyText) || /pr[eé]-reserva.*c[oó]digo|pix\s+copia\s+e\s+cola|000201/i.test(replyText);
-      const candidateHasDateQuote = Boolean(
-        convState.hasDates && (
-          /datas\s+informadas/i.test(replyText) ||
-          /or[cç]amento\s+total\s+para\s+o\s+per[ií]odo/i.test(replyText) ||
-          (convState.displayCheckIn && replyText.includes(convState.displayCheckIn))
-        )
-      );
-      const candidateRepeatsGenericQuote = !candidateHasPreReservation && !candidateHasDateQuote && (
-        hasRecentlySentPricingQuote([{ fromMe: true, text: replyText }]) ||
-        /no canal direto da corpflats|nossas diárias para flats|sem café:\s*a partir|com café da manhã no quarto:\s*a partir/i.test(replyText)
-      );
-
-      const isAlreadyAskingDates = /datas?\s+(?:de\s+)?(?:entrada|check-?in)/i.test(replyText) && !candidateRepeatsGenericQuote;
-
-      if (convState.hasDates) {
-        // Se temos datas (atuais ou do histórico), garante que a resposta execute a ação real (pré-reserva ou disponibilidade/orçamento)
-        const needsPreReservationNow = convState.wantsToBook && !candidateHasPreReservation && (db?.flats?.length > 0);
-        if (candidateRepeatsGenericQuote || isAlreadyAskingDates || needsPreReservationNow || (!candidateHasPreReservation && !candidateHasDateQuote)) {
-          const stepResult = executeConversationalBookingStep({
-            messageText: queryText,
-            history: effectiveHistory,
-            guestContext,
-            db,
-            aiConfig
-          });
-          if (stepResult.handled && stepResult.replyText) {
-            replyText = stepResult.replyText;
-          }
-        }
-      } else {
-        if (!isAlreadyAskingDates || candidateRepeatsGenericQuote) {
-          const stepResult = executeConversationalBookingStep({
-            messageText: queryText,
-            history: effectiveHistory,
-            guestContext,
-            db,
-            aiConfig
-          });
-          if (stepResult.handled && stepResult.replyText) {
-            replyText = stepResult.replyText;
-          }
-        }
-      }
     }
   }
 
@@ -8659,18 +8620,9 @@ export function generateHeuristicResponse(messageText = "", guestContext = {}, a
     }
   }
 
-  // 0.75 Solicitação ou Intenção de Nova Reserva (Booking Request & Conversational State Progression)
+  // 0.75 Contingência acolhedora para solicitação de reserva (coleta os 4 itens sem usar o orquestrador legado)
   if (isReservationBookingRequest(text) || (queryAnalysis.type === "RESERVATION_REQUEST")) {
-    const stepResult = executeConversationalBookingStep({
-      messageText: text,
-      history: effectiveHistory,
-      guestContext,
-      db: activeDb,
-      aiConfig
-    });
-    if (stepResult && stepResult.handled && stepResult.replyText) {
-      return stepResult.replyText;
-    }
+    return ret(`Olá${name}! Com certeza posso te ajudar com a reserva 🏨✨\n\nPara eu consultar a disponibilidade real e te passar o valor exato, pode me informar:\n• Datas de entrada (check-in) e saída (check-out)\n• Quantas pessoas (1 ou 2)\n• Com ou sem café da manhã\n• Se forem 2 pessoas, preferência por cama Queen ou 2 camas de solteiro`);
   }
 
   // 0.8 Motor Dinâmico de Cotações, Diárias e Tarifas (Prioridade Máxima sobre comodidades e rotinas operacionais)
@@ -8700,19 +8652,10 @@ export function generateHeuristicResponse(messageText = "", guestContext = {}, a
       return ret(`${greetingSalutation} 🥐☕ O café da manhã da CorpFlats é servido exclusivamente em deliciosa bandeja personalizada com todo conforto diretamente no seu flat!\n\n• *Valor avulso:* R$ 35,00 por pessoa/dia.\n• *Dica especial:* Ao reservar sua diária diretamente conosco no plano com café incluso, você ganha o benefício exclusivo de *isenção total da taxa de limpeza*!\n\nGostaria de consultar as diárias com café para alguma data específica? ✨`);
     }
 
-    // 2.2 Se o hóspede já informou datas concretas na pergunta de disponibilidade/preço, consulta disponibilidade e orçamento reais no PMS!
+    // 2.2 Contingência acolhedora sem acionar o orquestrador legado executeConversationalBookingStep
     const directDates = parseNaturalDatesFromText(text, guestContext?.todayStr);
-    if (directDates && activeDb && Array.isArray(activeDb.flats) && activeDb.flats.length > 0) {
-      const stepResult = executeConversationalBookingStep({
-        messageText: text,
-        history: effectiveHistory,
-        guestContext,
-        db: activeDb,
-        aiConfig
-      });
-      if (stepResult && stepResult.handled && stepResult.replyText) {
-        return stepResult.replyText;
-      }
+    if (directDates) {
+      return ret(`Olá${name}! Para eu consultar a disponibilidade real para *${directDates.displayCheckIn} a ${directDates.displayCheckOut}* e te passar o valor exato, pode me informar por favor:\n• Para quantas pessoas (1 ou 2)\n• Com ou sem café da manhã\n• Se forem 2 pessoas, preferência por cama Queen ou 2 camas de solteiro 🏨✨`);
     }
 
     // 3. Consulta valores base no banco dinâmico
@@ -9051,10 +8994,29 @@ export function stripRedundantGreetingForOngoingConversation(replyText = "", his
 
   let cleaned = replyText.trim();
 
-  // Remove "Recebi sua mensagem." e autoapresentação "Sou a Sofia, concierge virtual da CorpFlats..."
+  // Se o hóspede respondeu com despedida curta ("Boa noite", "Tchau", "Até lá") logo após um encerramento da Sofia,
+  // preserva uma resposta de despedida cordial sem mutilar a saudação de despedida
+  const isGuestPureFarewell = /^(?:boa\s+noite|bom\s+dia|boa\s+tarde|tchau|at[eé]\s+(?:mais|logo|breve|l[aá])|bom\s+descanso|obrigad[oa]|valeu)[!.,\s]*$/i.test(cleanCurrent);
+  const lastBotMsg = [...historyBeforeCurrent].reverse().find(m => m && m.fromMe && String(m.text || "").trim().length > 0);
+  const lastBotEndedWithClosing = Boolean(
+    lastBotMsg &&
+    /(?:boa\s+noite|bom\s+descanso|at[eé]\s+l[aá]|at[eé]\s+breve|[aà]\s+disposi[cç][aã]o|s[oó]\s+me\s+chamar|qualquer\s+coisa)[^a-zA-Z0-9]*$/i.test(String(lastBotMsg.text || "").trim())
+  );
+  if (isGuestPureFarewell && lastBotEndedWithClosing && cleaned.length <= 160 && /^(?:Boa\s+noite|Bom\s+dia|Boa\s+tarde|Bom\s+descanso|At[eé]\s+)/i.test(cleaned)) {
+    const sanitizedFarewell = cleaned
+      .replace(/\s*Tudo\s+(?:bem|certo|[oó]timo|bom)(?:\s+(?:por\s+a[ií]|com\s+voc[eê]|contigo|por\s+aqui))?\s*[?!.]+/gi, "")
+      .trim();
+    if (sanitizedFarewell) {
+      return sanitizedFarewell;
+    }
+  }
+
+  // Remove saudação redundante, cláusula fática completa ("Tudo bem por aí?" / "Tudo bem?") e autoapresentação
+  // NUNCA corta "Tudo bem" no meio de uma frase deixando fragmentos órfãos como "Por aí?"
   cleaned = cleaned
     .replace(/^(?:Ol[aá]|Oi|Bom\s+dia|Boa\s+tarde|Boa\s+noite)(?:,\s*(?:Sr\.|Sra\.|Sr\(a\)\.)?\s*[A-Za-zÀ-ÿ]+)?[!.,\s]*/i, "")
-    .replace(/^Tudo\s+bem\??[!.,\s]*/i, "")
+    .replace(/^Tudo\s+(?:bem|certo|[oó]timo|bom)(?:\s+(?:por\s+a[ií]|com\s+voc[eê]|contigo|por\s+aqui))?(?:[?!.]+(?:\s+|$)|$)/i, "")
+    .replace(/^(?:Por\s+a[ií]|Com\s+voc[eê])\s*[?!.]+\s*/i, "")
     .replace(/^Recebi\s+sua\s+mensagem[.!\s]*/i, "")
     .replace(/^Sou\s+a\s+Sofia,\s*concierge\s+virtual\s+da\s+CorpFlats\s*(?:🏨)?[.!\s]*/i, "")
     .trim();
@@ -10019,7 +9981,7 @@ export async function generateAiWhatsAppResponse({ db, phone, messageText, quote
     `- Fumo: ${aiConfig.knowledgeBase.smokingPolicy}`,
     `- Comodidades: ${aiConfig.knowledgeBase.amenities}`,
     `- Reserva Direta: ${aiConfig.knowledgeBase.directBookingBenefits} | Site: ${aiConfig.knowledgeBase.siteUrl} | WhatsApp: ${aiConfig.knowledgeBase.receptionPhone}`,
-    `[TARIFAS DIRETAS BASE] Sem café: a partir de R$ 237/noite (+ R$ 70 limpeza única). Com café no quarto (+R$ 35/pessoa/dia, ISENTO de taxa de limpeza): a partir de R$ 272 (1p) / R$ 307 (2p). 3º hóspede: +R$ 60/diária.`,
+    `[TARIFAS] Sempre consulte valores em tempo real usando \`calcular_orcamento\` (considerando mapa dinâmico de tarifas e Tarifas Fixas do CRM). Nunca cite valores fixos antigos nem mencione "isenção de taxa de limpeza".`,
     systemActionsNotice,
     globalFaqStaticSection
   ].filter(Boolean).join("\n");
@@ -15948,10 +15910,16 @@ function buildFallbackVehicleConfirmationFromToolResult(fnResult = {}) {
 }
 
 const VEHICLE_REGISTRATION_CLAIM_RE =
-  /(?:\b(?:j[aá]\s+)?(?:cadastrei|cadastramos|registrei|registramos|salvei|salvamos|atualizei|atualizamos|vinculei|vinculamos|anotei|anotamos|inclu[ií]|inclu[ií]mos|autorizei|autorizamos|liberei|liberamos)\b[^\n.!?]{0,75}\b(?:placa|ve[ií]culo|carro|garagem|estacionamento)\b|\b(?:placa|ve[ií]culo|carro)\b[^\n.!?]{0,60}\b(?:j[aá]\s+)?(?:foi\s+|est[aá]\s+)?(?:cadastrad[oa]|registrad[oa]|salv[oa]|atualizad[oa]|vinculad[oa]|autorizad[oa]|liberad[oa])\b|\b(?:autoriza[cç][aã]o|libera[cç][aã]o)\b[^\n.!?]{0,45}\b(?:garagem|estacionamento|ve[ií]culo|placa)\b[^\n.!?]{0,45}\b(?:j[aá]\s+foi\s+enviada|enviada\s+para\s+a\s+garagem)\b)/i;
+  /(?:\b(?:j[aá]\s+)?(?:cadastrei|cadastramos|registrei|registramos|salvei|salvamos|atualizei|atualizamos|vinculei|vinculamos|anotei|anotamos|inclu[ií]|inclu[ií]mos|autorizei|autorizamos|liberei|liberamos)\b[^\n.!?,;]{0,40}\b(?:placa|ve[ií]culo|carro|garagem|estacionamento)\b|\b(?:placa|ve[ií]culo|carro)\b[^\n.!?,;]{0,45}\b(?:j[aá]\s+)?(?:foi\s+|est[aá]\s+)?(?:cadastrad[oa]|registrad[oa]|salv[oa]|atualizad[oa]|vinculad[oa]|autorizad[oa]|liberad[oa])\b|\b(?:autoriza[cç][aã]o|libera[cç][aã]o)\b[^\n.!?,;]{0,40}\b(?:garagem|estacionamento|ve[ií]culo|placa)\b[^\n.!?,;]{0,40}\b(?:j[aá]\s+foi\s+enviada|enviada\s+para\s+a\s+garagem)\b)/i;
+
+const HARD_VEHICLE_REGISTRATION_CLAIM_RE =
+  /(?:\b(?:j[aá]\s+)?(?:cadastrei|cadastramos|registrei|registramos|vinculei|vinculamos|autorizei|autorizamos|liberei|liberamos)\b[^\n.!?,;]{0,30}\b(?:placa|ve[ií]culo|carro|garagem)\b|\b(?:placa|ve[ií]culo|carro)\b[^\n.!?,;]{0,35}\b(?:j[aá]\s+)?(?:foi\s+|est[aá]\s+)?(?:cadastrad[oa]|registrad[oa]|vinculad[oa]|autorizad[oa]|liberad[oa])\b|\b(?:autoriza[cç][aã]o|libera[cç][aã]o)\b[^\n.!?,;]{0,35}\b(?:garagem|estacionamento|ve[ií]culo|placa)\b[^\n.!?,;]{0,35}\b(?:j[aá]\s+foi\s+enviada|enviada\s+para\s+a\s+garagem)\b)/i;
+
+const GUEST_VEHICLE_TOPIC_RE =
+  /\b(?:placa|ve[ií]culo|carro|moto|autom[oó]vel|garagem|estacionamento|vaga)\b/i;
 
 const VEHICLE_POLICY_OR_NEGATION_EXCLUSION_RE =
-  /\b(?:basta\s+enviar|pode\s+enviar|me\s+(?:envi[ae]|inform[ae]|pass[ae])|assim\s+que|quando\s+(?:voc[eê]|nos)\s+enviar|n[aã]o\s+(?:cadastrei|registrei|salvei|consegui|foi\s+cadastrad|enviamos)|ainda\s+n[aã]o)\b/i;
+  /\b(?:basta\s+enviar|pode\s+enviar|me\s+(?:envi[ae]|inform[ae]|pass[ae])|assim\s+que|quando\s+(?:voc[eê]|nos)\s+enviar|caso\s+venha|se\s+vier|se\s+precisar|caso\s+precise|temos\s+(?:vaga|estacionamento|garagem)|possu[ií]mos\s+(?:vaga|estacionamento|garagem)|estacionamento\s+(?:gratuito|rotativo|coberto)|garagem\s+(?:gratuita|rotativa|coberta)|vaga\s+(?:rotativa|gratuita|coberta)|n[aã]o\s+(?:cadastrei|registrei|salvei|consegui|foi\s+cadastrad|enviamos)|ainda\s+n[aã]o)\b/i;
 
 const FALSE_RESERVATION_CONFIRMATION_RE =
   /(?:\b(?:sua|a)\s+reserva\b[^\n.!?]{0,45}\b(?:est[aá]\s+)?confirmad[ao]\b|\breserva\s+est[aá]\s+confirmad[ao]\b|\bconfirmo\s+(?:a\s+)?(?:sua\s+)?reserva\b|\best[aá]\s+tudo\s+(?:certo|confirmado)\s+(?:com\s+a\s+sua|para\s+a\s+sua)\s+(?:reserva|hospedagem|chegada)\b|\bj[aá]\s+(?:cadastrei|registrei|atualizei|salvei|vinculei)[^\n.!?]{0,65}\bna\s+sua\s+reserva\b)/i;
@@ -15976,7 +15944,8 @@ export function enforceVehicleAndReservationTruthfulnessGuard({
   replyText = "",
   guestContext = null,
   functionCall = null,
-  functionResult = null
+  functionResult = null,
+  messageText = ""
 } = {}) {
   const txt = String(replyText || "").trim();
   if (!txt) return { replyText: txt, corrected: false };
@@ -16017,7 +15986,25 @@ export function enforceVehicleAndReservationTruthfulnessGuard({
   }
 
   // Guarda 2: LLM afirmou que cadastrou/salvou/liberou placa ou veículo SEM ter executado `atualizar_dados_hospede` com sucesso!
-  if (!calledVehicleToolSuccessfully && claimsVehicleRegistrationWithoutTool(txt)) {
+  // Evita falso positivo quando o hóspede nem mencionou veículo/garagem na mensagem e o LLM só citou estacionamento/preferências gerais.
+  const rawGuestMsg = String(messageText || "").trim();
+  const guestTouchedVehicleTopic =
+    !rawGuestMsg ||
+    GUEST_VEHICLE_TOPIC_RE.test(rawGuestMsg) ||
+    Boolean(extractExplicitVehiclePlateFromText(rawGuestMsg));
+  const replyHasHardVehicleClaim =
+    Boolean(extractExplicitVehiclePlateFromText(txt)) ||
+    txt
+      .split(/[\n.!?]+/)
+      .map(s => s.trim())
+      .filter(Boolean)
+      .some(c => HARD_VEHICLE_REGISTRATION_CLAIM_RE.test(c) && !VEHICLE_POLICY_OR_NEGATION_EXCLUSION_RE.test(c));
+
+  if (
+    !calledVehicleToolSuccessfully &&
+    claimsVehicleRegistrationWithoutTool(txt) &&
+    (guestTouchedVehicleTopic || replyHasHardVehicleClaim || functionCall?.name === "atualizar_dados_hospede")
+  ) {
     const guestFirstName = guestContext?.guestName ? `, ${String(guestContext.guestName).split(" ")[0].trim()}` : "";
     if (functionCall?.name === "atualizar_dados_hospede" && functionResult?.status === "BLOQUEADO_PELA_REGRA") {
       const blockedFallback = buildFallbackVehicleConfirmationFromToolResult(functionResult);
@@ -18308,7 +18295,8 @@ async function classifyAmbiguousReservationIntentWithLlm({ messageText, history 
       .map((m) => `${m.fromMe ? "Hotel" : "Contato"}: ${String(m.text || "").slice(0, 140)}`)
       .join("\n");
     const prompt = [
-      `Classifique se a mensagem abaixo demonstra interesse em fazer uma reserva, consultar disponibilidade, saber preço/diárias, ou tirar dúvida pré-reserva sobre hospedagem/flats.`,
+      `Classifique se a mensagem abaixo demonstra interesse em fazer uma NOVA reserva, consultar disponibilidade de novas datas, saber preço/diárias de hospedagem, ou tirar dúvida pré-reserva sobre flats.`,
+      `IMPORTANTE — Responda FALSE (isReservationIntent: false) para QUALQUER assunto de estadia atual ou operacional: late check-out, early check-in, horário de saída/entrada de quem já tem reserva, estender/alterar/cancelar reserva já existente, Wi-Fi, garagem/placa, pré-check-in, nota fiscal, manutenção, café de amanhã, avaliação/NPS ou dúvidas operacionais.`,
       `Responda EXCLUSIVAMENTE em JSON válido: {"isReservationIntent": true|false, "reason": "curto"}`,
       recentMsgs ? `Histórico recente:\n${recentMsgs}` : "",
       `Mensagem atual: "${String(messageText || "").slice(0, 400)}"`
@@ -18707,7 +18695,66 @@ export async function tryProcessIsolatedReservationAssistant({
   };
 }
 
-export async function processAiInboundMessage({
+// Serialização por telefone: impede duas execuções concorrentes de `processAiInboundMessage`
+// para o mesmo hóspede quando chegam mensagens seguidas com poucos segundos de diferença.
+if (!globalThis.__sofiaPhoneTurnQueue) {
+  globalThis.__sofiaPhoneTurnQueue = new Map();
+}
+if (!globalThis.__sofiaPhoneInFlightCounts) {
+  globalThis.__sofiaPhoneInFlightCounts = new Map();
+}
+
+function resolvePhoneTurnLockKey(rawPhone = "") {
+  const cleaned = cleanWhatsAppPhone(rawPhone) || String(rawPhone || "").replace(/\D/g, "");
+  return cleaned.length >= 8 ? cleaned.slice(-11) : cleaned;
+}
+
+export function isPhoneAiTurnInFlight(rawPhone = "") {
+  const key = resolvePhoneTurnLockKey(rawPhone);
+  if (!key) return false;
+  return (globalThis.__sofiaPhoneInFlightCounts.get(key) || 0) > 0;
+}
+
+export function awaitPhoneAiTurnIdle(rawPhone = "") {
+  const key = resolvePhoneTurnLockKey(rawPhone);
+  if (!key) return Promise.resolve();
+  return globalThis.__sofiaPhoneTurnQueue.get(key) || Promise.resolve();
+}
+
+export async function processAiInboundMessage(params = {}) {
+  const lockKey = resolvePhoneTurnLockKey(params?.cleanTarget || params?.incomingInfo?.phone || "");
+  if (!lockKey) {
+    return _processAiInboundMessageImpl(params);
+  }
+
+  const prevChain = globalThis.__sofiaPhoneTurnQueue.get(lockKey) || Promise.resolve();
+  const nextCount = (globalThis.__sofiaPhoneInFlightCounts.get(lockKey) || 0) + 1;
+  globalThis.__sofiaPhoneInFlightCounts.set(lockKey, nextCount);
+
+  const runTurn = prevChain
+    .catch(() => {})
+    .then(() => _processAiInboundMessageImpl(params));
+
+  const cleanupChain = runTurn.then(
+    () => {},
+    () => {}
+  ).finally(() => {
+    const remaining = Math.max(0, (globalThis.__sofiaPhoneInFlightCounts.get(lockKey) || 1) - 1);
+    if (remaining === 0) {
+      globalThis.__sofiaPhoneInFlightCounts.delete(lockKey);
+      if (globalThis.__sofiaPhoneTurnQueue.get(lockKey) === cleanupChain) {
+        globalThis.__sofiaPhoneTurnQueue.delete(lockKey);
+      }
+    } else {
+      globalThis.__sofiaPhoneInFlightCounts.set(lockKey, remaining);
+    }
+  });
+
+  globalThis.__sofiaPhoneTurnQueue.set(lockKey, cleanupChain);
+  return runTurn;
+}
+
+async function _processAiInboundMessageImpl({
   db,
   incomingInfo,
   cleanTarget,
@@ -18777,11 +18824,12 @@ export async function processAiInboundMessage({
   });
 
   const isDev = isDeveloperPhone(cleanTarget, db);
-  const pendingEmailCorrectionMatch = !isDev
+  const isolatedModules = getIsolatedSofiaModulesConfig(db);
+  const pendingEmailCorrectionMatch = (!isDev && isolatedModules.emailCorrection !== false)
     ? findPendingEmailCorrectionReservation(db, cleanTarget, conv, { allowFalsePositiveZohoRecovery: true })
     : null;
-  const isPendingEmailCorrectionReply = !isDev && hasActivePendingEmailCorrectionForGuest(db, cleanTarget, conv);
-  const isPendingGuestPhoneCorrectionReply = !isDev && hasActivePendingGuestPhoneCorrectionForRequester(db, cleanTarget, conv);
+  const isPendingEmailCorrectionReply = !isDev && isolatedModules.emailCorrection !== false && hasActivePendingEmailCorrectionForGuest(db, cleanTarget, conv);
+  const isPendingGuestPhoneCorrectionReply = !isDev && isolatedModules.guestPhoneCapture !== false && hasActivePendingGuestPhoneCorrectionForRequester(db, cleanTarget, conv);
 
   // 2.0. Correção automática de e-mail pendente (LLM + Tool Calling `atualizar_dados_hospede`):
   // Quando a Sofia geral está restrita (desativada, testMode, pausada, operador conduzindo, copiloto, fora de expediente ou apiActionsEnabled=false),
@@ -18823,21 +18871,23 @@ export async function processAiInboundMessage({
   // evita abrir a Sofia completa em testMode/pausada para mensagens que NÃO são correção de e-mail.
   const isPendingCorrectionReply = isPendingGuestPhoneCorrectionReply || (!isSofiaRestrictedForContact && isPendingEmailCorrectionReply);
 
-  // 2.1. Quando a Sofia está DESATIVADA globalmente ou no canal ai_agent:
-  // NÃO processa mensagens comuns com IA (0 tokens Gemini), mas mantém ativas as ações operacionais
-  // direcionadas: captura automática de placa/veículo (somente sob sinal real no pré-filtro),
-  // coleta de CPF/CNPJ pendente pós-checkout, aprovações do gestor e detecção de pré-reserva (0 tokens).
-  if ((aiConfig.enabled === false || aiChannel?.enabled === false) && !isPendingCorrectionReply) {
-    if (isDev) {
-      cleanupStaleManagerProposals(db, saveDatabase);
-      const devApprovals = [
+  // 2.05. Aprovações pendentes do gestor (Manutenção, Extensão, Cancelamento, Fiscal) — SEM a legada Assistente Ativa de Pré-Reservas
+  if (isDev && !isPendingCorrectionReply) {
+    cleanupStaleManagerProposals(db, saveDatabase);
+    const hasExplicitManagerProposalId = /#?(?:maint|ext|canc|nfse)-[a-z0-9\-]+/i.test(incomingInfo.text);
+    const hasExplicitFiscalApprovalCmd = /\b(?:aprovar|aprovo|aprovado|reprovar|recusar|nfse-app|nfse-pre|aprovar\s+fiscal)\b/i.test(incomingInfo.text);
+    const isAwaitingFiscalConfForDevEarly = Boolean(
+      conv?.fiscalConferenceState &&
+      (conv.fiscalConferenceState.status === "awaiting_confirmation" || conv.fiscalConferenceState.pendingFieldEdit)
+    );
+    const devSimulatingGuestBookingEarly = !hasExplicitManagerProposalId && isDevInActiveGuestBookingFlow(conv, incomingInfo.text);
+    if (!isAwaitingFiscalConfForDevEarly && !devSimulatingGuestBookingEarly) {
+      const devApprovalsEarly = [
         handleManagerMaintenanceReply,
         handleManagerExtensionReply,
-        handleManagerCancellationReply,
-        handleManagerPreReservationReply,
-        handleManagerFiscalApprovalReply
+        handleManagerCancellationReply
       ];
-      for (const approvalFn of devApprovals) {
+      for (const approvalFn of devApprovalsEarly) {
         try {
           const apRes = await approvalFn({
             db,
@@ -18853,11 +18903,64 @@ export async function processAiInboundMessage({
             return apRes;
           }
         } catch (err) {
-          console.warn("[WhatsApp AI Disabled Manager Reply] Aviso:", err?.message || err);
+          console.warn("[WhatsApp AI Manager Reply] Aviso:", err?.message || err);
         }
       }
     }
+    if (!isAwaitingFiscalConfForDevEarly || hasExplicitFiscalApprovalCmd) {
+      try {
+        const fiscalEarlyRes = await handleManagerFiscalApprovalReply({
+          db,
+          cleanTarget,
+          messageText: incomingInfo.text,
+          conv,
+          sendZapiMessage,
+          appendMessageFn,
+          saveDatabase,
+          createNotification
+        });
+        if (fiscalEarlyRes && fiscalEarlyRes.handled) {
+          return fiscalEarlyRes;
+        }
+      } catch (err) {
+        console.warn("[WhatsApp AI Fiscal Manager Reply] Aviso:", err?.message || err);
+      }
+    }
+  }
 
+  // 2.08. PRIORIDADE ABSOLUTA — Módulo Isolado: Assistente de Reservas (Sofia Reservas)
+  // Roda ANTES da Sofia Geral (mesmo quando Sofia Geral está ligada, em Modo Teste, Copiloto, Fora de Expediente ou Desligada),
+  // garantindo que pedidos de reserva e testes do gestor sempre usem o novo Assistente de Reservas
+  // (4 itens obrigatórios, Raio-X sob demanda, trava de flat, Tarifa Fixa CRM e validade dinâmica),
+  // enquanto assuntos operacionais (late check-out, Wi-Fi, manutenção, etc.) passam livremente adiante!
+  let reservationAssistantGateReason = null;
+  if (!isPendingCorrectionReply && !incomingInfo.fromMe && !incomingInfo.isGroup && getReservationAssistantConfig(db).enabled) {
+    try {
+      const resAssistPriority = await tryProcessIsolatedReservationAssistant({
+        db,
+        conv,
+        cleanTarget,
+        incomingInfo,
+        isDev,
+        saveDatabase,
+        createNotification,
+        sendZapiMessage,
+        appendMessageFn,
+        aiClientMock
+      });
+      if (resAssistPriority?.handled) {
+        return resAssistPriority;
+      }
+      reservationAssistantGateReason = resAssistPriority?.reason || null;
+    } catch (err) {
+      console.warn("[Reservation Assistant Isolated] Erro ao processar mensagem prioritária:", err?.message || err);
+    }
+  }
+
+  // 2.1. Quando a Sofia Geral está DESATIVADA globalmente ou no canal ai_agent:
+  // NÃO processa mensagens comuns com IA (0 tokens Gemini), mas mantém ativos os micro-módulos isolados ligados
+  // (Vínculo OTA, Captura de Veículo/Garagem, Coleta CPF/CNPJ Pós-Checkout e Triagem Noturna Offline).
+  if ((aiConfig.enabled === false || aiChannel?.enabled === false) && !isPendingCorrectionReply) {
     const operatorActiveWhenDisabled = Boolean(
       conv?.aiPaused === true ||
       (conv && hasHumanOperatorMessagesInConversation(conv, db))
@@ -18865,45 +18968,49 @@ export async function processAiInboundMessage({
     const guestScheduleActiveForCodeLink = Boolean(
       db?.zapiConfig?.enabled !== false &&
       db?.zapiConfig?.channels?.guest_schedule?.enabled !== false &&
-      db?.whatsappAiSettings?.autoOtaLinkWhenAiDisabled !== false
+      isolatedModules.otaAutoLink !== false
     );
-    const disabledOtaRes = await tryAutoLinkOtaReservationInPausedConversation({
-      db,
-      conv,
-      cleanTarget,
-      incomingInfo,
-      aiConfig,
-      saveDatabase,
-      createNotification,
-      sendZapiMessage,
-      appendMessageFn,
-      aiClientMock,
-      allowAutonomousReply: !operatorActiveWhenDisabled && guestScheduleActiveForCodeLink,
-      allowLlmWhenPaused: false,
-      requireExplicitDbCode: true
-    });
-    if (disabledOtaRes?.handled) {
-      return disabledOtaRes;
+    if (isolatedModules.otaAutoLink !== false) {
+      const disabledOtaRes = await tryAutoLinkOtaReservationInPausedConversation({
+        db,
+        conv,
+        cleanTarget,
+        incomingInfo,
+        aiConfig,
+        saveDatabase,
+        createNotification,
+        sendZapiMessage,
+        appendMessageFn,
+        aiClientMock,
+        allowAutonomousReply: !operatorActiveWhenDisabled && guestScheduleActiveForCodeLink,
+        allowLlmWhenPaused: false,
+        requireExplicitDbCode: true
+      });
+      if (disabledOtaRes?.handled) {
+        return disabledOtaRes;
+      }
     }
 
-    const disabledVehRes = await tryAutoRegisterVehicleInPausedConversation({
-      db,
-      conv,
-      cleanTarget,
-      incomingInfo,
-      aiConfig,
-      saveDatabase,
-      createNotification,
-      sendZapiMessage,
-      appendMessageFn,
-      aiClientMock,
-      allowAutonomousReply: true
-    });
-    if (disabledVehRes?.handled) {
-      return disabledVehRes;
+    if (isolatedModules.vehicleCapture !== false) {
+      const disabledVehRes = await tryAutoRegisterVehicleInPausedConversation({
+        db,
+        conv,
+        cleanTarget,
+        incomingInfo,
+        aiConfig,
+        saveDatabase,
+        createNotification,
+        sendZapiMessage,
+        appendMessageFn,
+        aiClientMock,
+        allowAutonomousReply: true
+      });
+      if (disabledVehRes?.handled) {
+        return disabledVehRes;
+      }
     }
 
-    if (!isDev && conv?.awaitingMissingDocForCheckoutNfse && incomingInfo.text) {
+    if (!isDev && isolatedModules.fiscalMissingDoc !== false && conv?.awaitingMissingDocForCheckoutNfse && incomingInfo.text) {
       try {
         const missingDocRes = await handleWhatsAppFiscalFlow({
           db,
@@ -18927,59 +19034,20 @@ export async function processAiInboundMessage({
       }
     }
 
-    let activePreResDisabledEval = null;
-    if (!isDev && conv && isOperatorConductingConversation(conv, db, incomingInfo)) {
-      try {
-        activePreResDisabledEval = await evaluateAndNotifyActivePreReservation({
-          db,
-          conv,
-          cleanTarget,
-          incomingInfo,
-          saveDatabase,
-          createNotification,
-          sendZapiMessage,
-          appendMessageFn
-        });
-      } catch (err) {
-        console.warn("[Active Pre-Reservation Assistant] Erro ao avaliar conversa com Sofia desativada:", err.message);
-      }
-    }
-
-    // Módulo Isolado: Assistente de Reservas (funciona 24h de forma 100% independente da Sofia geral,
-    // com Switch, Modo Teste e Whitelist próprios — tem prioridade sobre a triagem noturna determinística)
-    if (!incomingInfo.fromMe && !incomingInfo.isGroup) {
-      try {
-        const resAssistRes = await tryProcessIsolatedReservationAssistant({
-          db,
-          conv,
-          cleanTarget,
-          incomingInfo,
-          isDev,
-          saveDatabase,
-          createNotification,
-          sendZapiMessage,
-          appendMessageFn,
-          aiClientMock
-        });
-        if (resAssistRes?.handled) {
-          return resAssistRes;
-        }
-      } catch (err) {
-        console.warn("[Reservation Assistant Isolated] Erro ao processar mensagem com Sofia geral desativada:", err?.message || err);
-      }
-    }
-
     // #INS-111: Triagem determinística fora do expediente (0 tokens Gemini, cooldown 24h)
-    // Garante acolhimento de leads noturnos (com link de reserva direta + instrução de identificação OTA)
-    // e envio de link de Pré-Check-in Digital para hóspedes confirmados pendentes quando a Sofia está desativada.
-    if (!isDev && !incomingInfo.fromMe && !incomingInfo.isGroup) {
+    if (!isDev && !incomingInfo.fromMe && !incomingInfo.isGroup && isolatedModules.offlineNightTriage !== false) {
       try {
         const offlineTriageRes = await tryOfflineDeterministicAutoTriage({
           db,
           conv,
           cleanTarget,
           incomingInfo,
-          aiConfig,
+          aiConfig: {
+            ...aiConfig,
+            offlineAutoTriageEnabled: isolatedModules.offlineNightTriage !== false,
+            offlineAutoTriageStart: isolatedModules.offlineNightTriageStart || aiConfig.offlineAutoTriageStart || "20:00",
+            offlineAutoTriageEnd: isolatedModules.offlineNightTriageEnd || aiConfig.offlineAutoTriageEnd || "08:00"
+          },
           saveDatabase,
           sendZapiMessage,
           appendMessageFn
@@ -18995,7 +19063,7 @@ export async function processAiInboundMessage({
     return {
       skipped: true,
       reason: "ai_disabled",
-      ...(activePreResDisabledEval ? { activePreReservation: activePreResDisabledEval } : {})
+      ...(reservationAssistantGateReason ? { reservationAssistantGateReason } : {})
     };
   }
 
@@ -19013,80 +19081,51 @@ export async function processAiInboundMessage({
       .filter(Boolean);
     const isAllowed = isDev || allowed.some(a => targetNorm.endsWith(a.slice(-8)) || a.endsWith(targetNorm.slice(-8)));
     if (!isAllowed && aiChannel?.redirectToWhitelistOnTest !== true) {
-      const testModeOtaRes = await tryAutoLinkOtaReservationInPausedConversation({
-        db,
-        conv,
-        cleanTarget,
-        incomingInfo,
-        aiConfig,
-        saveDatabase,
-        createNotification,
-        sendZapiMessage,
-        appendMessageFn,
-        aiClientMock,
-        allowAutonomousReply: false,
-        allowLlmWhenPaused: false,
-        requireExplicitDbCode: true
-      });
-      if (testModeOtaRes?.handled) {
-        return testModeOtaRes;
-      }
-
-      const testModeVehRes = await tryAutoRegisterVehicleInPausedConversation({
-        db,
-        conv,
-        cleanTarget,
-        incomingInfo,
-        aiConfig,
-        saveDatabase,
-        createNotification,
-        sendZapiMessage,
-        appendMessageFn,
-        aiClientMock,
-        allowAutonomousReply: true
-      });
-      if (testModeVehRes?.handled) {
-        return testModeVehRes;
-      }
-
-      const testModeResAssist = await tryProcessIsolatedReservationAssistant({
-        db,
-        conv,
-        cleanTarget,
-        incomingInfo,
-        isDev: false,
-        saveDatabase,
-        createNotification,
-        sendZapiMessage,
-        appendMessageFn,
-        aiClientMock
-      });
-      if (testModeResAssist?.handled) {
-        return testModeResAssist;
-      }
-
-      let activePreResTestEval = null;
-      if (!isDev && conv && isOperatorConductingConversation(conv, db, incomingInfo)) {
-        try {
-          activePreResTestEval = await evaluateAndNotifyActivePreReservation({
-            db,
-            conv,
-            cleanTarget,
-            incomingInfo,
-            saveDatabase,
-            createNotification,
-            sendZapiMessage,
-            appendMessageFn
-          });
-        } catch (err) {
-          console.warn("[Active Pre-Reservation Assistant] Erro ao avaliar conversa em modo de teste:", err.message);
+      if (isolatedModules.otaAutoLink !== false) {
+        const testModeOtaRes = await tryAutoLinkOtaReservationInPausedConversation({
+          db,
+          conv,
+          cleanTarget,
+          incomingInfo,
+          aiConfig,
+          saveDatabase,
+          createNotification,
+          sendZapiMessage,
+          appendMessageFn,
+          aiClientMock,
+          allowAutonomousReply: false,
+          allowLlmWhenPaused: false,
+          requireExplicitDbCode: true
+        });
+        if (testModeOtaRes?.handled) {
+          return testModeOtaRes;
         }
       }
-      console.log(`[WhatsApp AI] Modo de Teste da IA ativo: mensagem de ${cleanTarget} ignorada pela IA.`);
+
+      if (isolatedModules.vehicleCapture !== false) {
+        const testModeVehRes = await tryAutoRegisterVehicleInPausedConversation({
+          db,
+          conv,
+          cleanTarget,
+          incomingInfo,
+          aiConfig,
+          saveDatabase,
+          createNotification,
+          sendZapiMessage,
+          appendMessageFn,
+          aiClientMock,
+          allowAutonomousReply: true
+        });
+        if (testModeVehRes?.handled) {
+          return testModeVehRes;
+        }
+      }
+
+      console.log(`[WhatsApp AI] Modo de Teste da IA ativo: mensagem de ${cleanTarget} ignorada pela Sofia Geral.`);
       return {
         skipped: true,
         reason: "test_mode_not_allowed",
-        ...(activePreResTestEval ? { activePreReservation: activePreResTestEval } : {})
+        ...(reservationAssistantGateReason ? { reservationAssistantGateReason } : {})
       };
     }
   }
@@ -19159,20 +19198,6 @@ export async function processAiInboundMessage({
       if (cancReply && cancReply.handled) {
         return cancReply;
       }
-
-      const preResReply = await handleManagerPreReservationReply({
-        db,
-        cleanTarget,
-        messageText: incomingInfo.text,
-        conv,
-        sendZapiMessage,
-        appendMessageFn,
-        saveDatabase,
-        createNotification
-      });
-      if (preResReply && preResReply.handled) {
-        return preResReply;
-      }
     }
 
     if (!isAwaitingFiscalConfForDev || hasExplicitFiscalApprovalCmd) {
@@ -19220,7 +19245,57 @@ export async function processAiInboundMessage({
       conv.aiPausedReason = null;
       conv.isDeveloper = true;
     } else {
-      const pausedOtaRes = await tryAutoLinkOtaReservationInPausedConversation({
+      if (isolatedModules.otaAutoLink !== false) {
+        const pausedOtaRes = await tryAutoLinkOtaReservationInPausedConversation({
+          db,
+          conv,
+          cleanTarget,
+          incomingInfo,
+          aiConfig,
+          saveDatabase,
+          createNotification,
+          sendZapiMessage,
+          appendMessageFn,
+          aiClientMock,
+          allowAutonomousReply: false,
+          allowLlmWhenPaused: false,
+          requireExplicitDbCode: true
+        });
+        if (pausedOtaRes?.handled) {
+          return pausedOtaRes;
+        }
+      }
+
+      if (isolatedModules.vehicleCapture !== false) {
+        const pausedVehRes = await tryAutoRegisterVehicleInPausedConversation({
+          db,
+          conv,
+          cleanTarget,
+          incomingInfo,
+          aiConfig,
+          saveDatabase,
+          createNotification,
+          sendZapiMessage,
+          appendMessageFn,
+          aiClientMock
+        });
+        if (pausedVehRes?.handled) {
+          return pausedVehRes;
+        }
+      }
+
+      console.log(`[WhatsApp AI] Conversa com ${cleanTarget} com IA pausada. Aguardando atendimento humano.`);
+      return {
+        skipped: true,
+        reason: "conversation_ai_paused"
+      };
+    }
+  }
+
+  // Se o operador humano está conduzindo a conversa no histórico (mesmo que aiPaused não estivesse marcado)
+  if (!isDev && !isPendingCorrectionReply && conv && conv.aiPaused !== false && hasHumanOperatorMessagesInConversation(conv, db)) {
+    if (isolatedModules.otaAutoLink !== false) {
+      const operatorOtaRes = await tryAutoLinkOtaReservationInPausedConversation({
         db,
         conv,
         cleanTarget,
@@ -19235,11 +19310,13 @@ export async function processAiInboundMessage({
         allowLlmWhenPaused: false,
         requireExplicitDbCode: true
       });
-      if (pausedOtaRes?.handled) {
-        return pausedOtaRes;
+      if (operatorOtaRes?.handled) {
+        return operatorOtaRes;
       }
+    }
 
-      const pausedVehRes = await tryAutoRegisterVehicleInPausedConversation({
+    if (isolatedModules.vehicleCapture !== false) {
+      const operatorVehRes = await tryAutoRegisterVehicleInPausedConversation({
         db,
         conv,
         cleanTarget,
@@ -19251,90 +19328,14 @@ export async function processAiInboundMessage({
         appendMessageFn,
         aiClientMock
       });
-      if (pausedVehRes?.handled) {
-        return pausedVehRes;
+      if (operatorVehRes?.handled) {
+        return operatorVehRes;
       }
-
-      let activePreResEval = null;
-      try {
-        activePreResEval = await evaluateAndNotifyActivePreReservation({
-          db,
-          conv,
-          cleanTarget,
-          incomingInfo,
-          saveDatabase,
-          createNotification,
-          sendZapiMessage,
-          appendMessageFn
-        });
-      } catch (err) {
-        console.warn("[Active Pre-Reservation Assistant] Erro ao avaliar conversa pausada:", err.message);
-      }
-      console.log(`[WhatsApp AI] Conversa com ${cleanTarget} com IA pausada. Aguardando atendimento humano.`);
-      return {
-        skipped: true,
-        reason: "conversation_ai_paused",
-        ...(activePreResEval ? { activePreReservation: activePreResEval } : {})
-      };
-    }
-  }
-
-  // Se o operador humano está conduzindo a conversa no histórico (mesmo que aiPaused não estivesse marcado)
-  if (!isDev && !isPendingCorrectionReply && conv && conv.aiPaused !== false && hasHumanOperatorMessagesInConversation(conv, db)) {
-    const operatorOtaRes = await tryAutoLinkOtaReservationInPausedConversation({
-      db,
-      conv,
-      cleanTarget,
-      incomingInfo,
-      aiConfig,
-      saveDatabase,
-      createNotification,
-      sendZapiMessage,
-      appendMessageFn,
-      aiClientMock,
-      allowAutonomousReply: false,
-      allowLlmWhenPaused: false,
-      requireExplicitDbCode: true
-    });
-    if (operatorOtaRes?.handled) {
-      return operatorOtaRes;
     }
 
-    const operatorVehRes = await tryAutoRegisterVehicleInPausedConversation({
-      db,
-      conv,
-      cleanTarget,
-      incomingInfo,
-      aiConfig,
-      saveDatabase,
-      createNotification,
-      sendZapiMessage,
-      appendMessageFn,
-      aiClientMock
-    });
-    if (operatorVehRes?.handled) {
-      return operatorVehRes;
-    }
-
-    let activePreResEval = null;
-    try {
-      activePreResEval = await evaluateAndNotifyActivePreReservation({
-        db,
-        conv,
-        cleanTarget,
-        incomingInfo,
-        saveDatabase,
-        createNotification,
-        sendZapiMessage,
-        appendMessageFn
-      });
-    } catch (err) {
-      console.warn("[Active Pre-Reservation Assistant] Erro ao avaliar conversa conduzida pelo operador:", err.message);
-    }
     return {
       skipped: true,
-      reason: "conversation_ai_paused",
-      ...(activePreResEval ? { activePreReservation: activePreResEval } : {})
+      reason: "conversation_ai_paused"
     };
   }
 
@@ -19465,48 +19466,35 @@ export async function processAiInboundMessage({
     let copilotOtaRes = null;
     let copilotVehRes = null;
     if (!isDev) {
-      copilotOtaRes = await tryAutoLinkOtaReservationInPausedConversation({
-        db,
-        conv,
-        cleanTarget,
-        incomingInfo,
-        aiConfig,
-        saveDatabase,
-        createNotification,
-        sendZapiMessage,
-        appendMessageFn,
-        aiClientMock,
-        allowAutonomousReply: false
-      });
-      copilotVehRes = await tryAutoRegisterVehicleInPausedConversation({
-        db,
-        conv,
-        cleanTarget,
-        incomingInfo,
-        aiConfig,
-        saveDatabase,
-        createNotification,
-        sendZapiMessage,
-        appendMessageFn,
-        aiClientMock,
-        allowAutonomousReply: false
-      });
-    }
-    let activePreResEval = null;
-    if (!isDev && conv) {
-      try {
-        activePreResEval = await evaluateAndNotifyActivePreReservation({
+      if (isolatedModules.otaAutoLink !== false) {
+        copilotOtaRes = await tryAutoLinkOtaReservationInPausedConversation({
           db,
           conv,
           cleanTarget,
           incomingInfo,
+          aiConfig,
           saveDatabase,
           createNotification,
           sendZapiMessage,
-          appendMessageFn
+          appendMessageFn,
+          aiClientMock,
+          allowAutonomousReply: false
         });
-      } catch (err) {
-        console.warn("[Active Pre-Reservation Assistant] Erro ao avaliar conversa em modo copilot:", err.message);
+      }
+      if (isolatedModules.vehicleCapture !== false) {
+        copilotVehRes = await tryAutoRegisterVehicleInPausedConversation({
+          db,
+          conv,
+          cleanTarget,
+          incomingInfo,
+          aiConfig,
+          saveDatabase,
+          createNotification,
+          sendZapiMessage,
+          appendMessageFn,
+          aiClientMock,
+          allowAutonomousReply: false
+        });
       }
     }
     // Modo apenas Copiloto: não responde sozinho para nenhum assunto
@@ -19514,8 +19502,7 @@ export async function processAiInboundMessage({
       skipped: true,
       reason: "mode_copilot_only",
       ...(copilotOtaRes?.silentOtaLinked ? { silentOtaLinked: true, suggestedReplyText: copilotOtaRes.suggestedReplyText } : {}),
-      ...(copilotVehRes?.silentVehicleCaptured ? { silentVehicleCaptured: true, suggestedReplyText: copilotVehRes.suggestedReplyText } : {}),
-      ...(activePreResEval ? { activePreReservation: activePreResEval } : {})
+      ...(copilotVehRes?.silentVehicleCaptured ? { silentVehicleCaptured: true, suggestedReplyText: copilotVehRes.suggestedReplyText } : {})
     };
   }
 
@@ -19540,55 +19527,40 @@ export async function processAiInboundMessage({
     }
 
     if (!isOffHours) {
-      await tryAutoLinkOtaReservationInPausedConversation({
-        db,
-        conv,
-        cleanTarget,
-        incomingInfo,
-        aiConfig,
-        saveDatabase,
-        createNotification,
-        sendZapiMessage,
-        appendMessageFn,
-        aiClientMock,
-        allowAutonomousReply: false
-      });
-      const offHoursVehRes = await tryAutoRegisterVehicleInPausedConversation({
-        db,
-        conv,
-        cleanTarget,
-        incomingInfo,
-        aiConfig,
-        saveDatabase,
-        createNotification,
-        sendZapiMessage,
-        appendMessageFn,
-        aiClientMock,
-        allowAutonomousReply: false
-      });
-
-      let activePreResEval = null;
-      if (conv) {
-        try {
-          activePreResEval = await evaluateAndNotifyActivePreReservation({
-            db,
-            conv,
-            cleanTarget,
-            incomingInfo,
-            saveDatabase,
-            createNotification,
-            sendZapiMessage,
-            appendMessageFn
-          });
-        } catch (err) {
-          console.warn("[Active Pre-Reservation Assistant] Erro ao avaliar conversa em horário comercial:", err.message);
-        }
+      if (isolatedModules.otaAutoLink !== false) {
+        await tryAutoLinkOtaReservationInPausedConversation({
+          db,
+          conv,
+          cleanTarget,
+          incomingInfo,
+          aiConfig,
+          saveDatabase,
+          createNotification,
+          sendZapiMessage,
+          appendMessageFn,
+          aiClientMock,
+          allowAutonomousReply: false
+        });
+      }
+      if (isolatedModules.vehicleCapture !== false) {
+        await tryAutoRegisterVehicleInPausedConversation({
+          db,
+          conv,
+          cleanTarget,
+          incomingInfo,
+          aiConfig,
+          saveDatabase,
+          createNotification,
+          sendZapiMessage,
+          appendMessageFn,
+          aiClientMock,
+          allowAutonomousReply: false
+        });
       }
       console.log(`[WhatsApp AI] Modo Fora do Expediente ativo, mas está em horário comercial (${brDate.toLocaleTimeString()}).`);
       return {
         skipped: true,
-        reason: "business_hours_active",
-        ...(activePreResEval ? { activePreReservation: activePreResEval } : {})
+        reason: "business_hours_active"
       };
     }
   }
@@ -19598,38 +19570,42 @@ export async function processAiInboundMessage({
 
   // 5.5. Se a chave comercial global apiActionsEnabled=false, garante captura operacional de veículo/garagem antes da resposta sem tools (#INS-087)
   if (!isDev && !isPendingCorrectionReply && getBotActionsSettings(db)?.apiActionsEnabled === false) {
-    const otaOnlyRes = await tryAutoLinkOtaReservationInPausedConversation({
-      db,
-      conv,
-      cleanTarget,
-      incomingInfo,
-      aiConfig,
-      saveDatabase,
-      createNotification,
-      sendZapiMessage,
-      appendMessageFn,
-      aiClientMock,
-      allowAutonomousReply: true
-    });
-    if (otaOnlyRes?.handled) {
-      return otaOnlyRes;
+    if (isolatedModules.otaAutoLink !== false) {
+      const otaOnlyRes = await tryAutoLinkOtaReservationInPausedConversation({
+        db,
+        conv,
+        cleanTarget,
+        incomingInfo,
+        aiConfig,
+        saveDatabase,
+        createNotification,
+        sendZapiMessage,
+        appendMessageFn,
+        aiClientMock,
+        allowAutonomousReply: true
+      });
+      if (otaOnlyRes?.handled) {
+        return otaOnlyRes;
+      }
     }
 
-    const vehicleOnlyRes = await tryAutoRegisterVehicleInPausedConversation({
-      db,
-      conv,
-      cleanTarget,
-      incomingInfo,
-      aiConfig,
-      saveDatabase,
-      createNotification,
-      sendZapiMessage,
-      appendMessageFn,
-      aiClientMock,
-      allowAutonomousReply: true
-    });
-    if (vehicleOnlyRes?.handled) {
-      return vehicleOnlyRes;
+    if (isolatedModules.vehicleCapture !== false) {
+      const vehicleOnlyRes = await tryAutoRegisterVehicleInPausedConversation({
+        db,
+        conv,
+        cleanTarget,
+        incomingInfo,
+        aiConfig,
+        saveDatabase,
+        createNotification,
+        sendZapiMessage,
+        appendMessageFn,
+        aiClientMock,
+        allowAutonomousReply: true
+      });
+      if (vehicleOnlyRes?.handled) {
+        return vehicleOnlyRes;
+      }
     }
   }
 
@@ -22141,7 +22117,12 @@ Deseja que eu crie a pré-reserva no sistema agora?
  * Avalia a conversa conduzida pelo operador humano e, caso contenha os 5 dados obrigatórios + intenção de reserva,
  * seleciona o Flat da Vez (Fair-Share), registra a proposta pendente e envia o resumo para o WhatsApp do gestor.
  */
-export async function evaluateAndNotifyActivePreReservation({
+export async function evaluateAndNotifyActivePreReservation() {
+  // Módulo legado "Assistente Ativa de Pré-Reservas" removido/substituído pelo Assistente de Reservas Isolado (Sofia Reservas).
+  return { triggered: false, handled: false, retired: true, reason: "legacy_active_pre_reservation_retired" };
+}
+
+export async function _legacyEvaluateAndNotifyActivePreReservationUnused({
   db,
   conv,
   cleanTarget,
@@ -22940,7 +22921,12 @@ export function parseManagerPreReservationCommand(text, proposal, db = null) {
 /**
  * Processa a resposta do gestor (no WhatsApp 22998505276) referente à proposta pendente da Assistente Ativa de Pré-Reservas.
  */
-export async function handleManagerPreReservationReply({
+export async function handleManagerPreReservationReply() {
+  // Módulo legado "Assistente Ativa de Pré-Reservas" removido/substituído pelo Assistente de Reservas Isolado (Sofia Reservas).
+  return { handled: false, retired: true, reason: "legacy_active_pre_reservation_retired" };
+}
+
+export async function _legacyHandleManagerPreReservationReplyUnused({
   db,
   cleanTarget,
   messageText,

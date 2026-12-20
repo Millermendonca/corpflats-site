@@ -4,6 +4,8 @@ import { useGetMe } from "@workspace/api-client-react"
 import { FrozenSlot } from "@/lib/render-freeze"
 import { Shell } from "@/components/layout"
 import { CorpFlatsIcon } from "@/components/brand-logo"
+import { SofiaModulesHub, type IsolatedModulesConfig } from "@/components/whatsapp/SofiaModulesHub"
+import { SofiaSimulatorPanel, type SimHistoryTurn } from "@/components/whatsapp/SofiaSimulatorPanel"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
@@ -545,7 +547,7 @@ const BOT_ACTIONS_METADATA: BotActionMeta[] = [
     title: "Autorizar Visita Temporária na Portaria",
     endpoint: "Tool: autorizar_visita_temporaria",
     method: "POST",
-    description: "Valida limite do flat, alerta proibição de pernoite/piscina/academia, coleta Nome + CPF e envia e-mail para soho@promenade.com.br.",
+    description: "Valida limite do flat, alerta proibição de pernoite/cobertura/jacuzzi/academia para visitantes, coleta Nome + CPF e envia e-mail para soho@promenade.com.br.",
     iconName: "CheckCheck",
     badgeText: "Portaria Soho",
     colorClass: "blue"
@@ -597,9 +599,10 @@ export default function WhatsappAutomation() {
   const { data: user, isLoading: loadingUser } = useGetMe()
   const { toast } = useToast()
 
-  // Tab control - Unificado para 5 abas principais com sub-navegação na Sofia AI
+  // Tab control - Unificado em 5 abas limpas com sub-navegação na Sofia AI
   const [activeTab, setActiveTab] = useState<string>("ai_hub")
-  const [aiSubTab, setAiSubTab] = useState<"training" | "behavior" | "permissions" | "simulator">("training")
+  const [aiSubTab, setAiSubTab] = useState<"modules" | "simulator" | "training" | "permissions">("modules")
+  const [queueSubTab, setQueueSubTab] = useState<"queue" | "history">("queue")
 
   // State: Templates
   const [templates, setTemplates] = useState<WhatsAppTemplate[]>([])
@@ -972,11 +975,12 @@ export default function WhatsappAutomation() {
   const [aiTestAllowedPhones, setAiTestAllowedPhones] = useState("22998505276")
   const [loadingAiConfig, setLoadingAiConfig] = useState(false)
   const [savingAiConfig, setSavingAiConfig] = useState(false)
-  const [simMessage, setSimMessage] = useState("Quero reservar para 2 pessoas com café")
-  const [simPhone, setSimPhone] = useState("22998505276")
+  const [simMessage, setSimMessage] = useState("Quero reservar de 20 a 22 para 2 pessoas")
+  const [simPhone, setSimPhone] = useState("22999990001")
   const [simMode, setSimMode] = useState<"reservation_assistant" | "general">("reservation_assistant")
   const [simulatingAi, setSimulatingAi] = useState(false)
   const [simResult, setSimResult] = useState<any>(null)
+  const [simHistory, setSimHistory] = useState<SimHistoryTurn[]>([])
 
   // ─── Módulo Isolado: Assistente de Reservas (Independente da Sofia Geral) ──
   const [reservationAssistantCfg, setReservationAssistantCfg] = useState<any>({
@@ -1002,8 +1006,23 @@ export default function WhatsappAutomation() {
     }
   })
   const [resAssistantWhitelistInput, setResAssistantWhitelistInput] = useState("22998505276")
+  const [resAssistantBlacklistInput, setResAssistantBlacklistInput] = useState("")
   const [savingResAssistant, setSavingResAssistant] = useState(false)
-  const [showResAssistantHoldEditor, setShowResAssistantHoldEditor] = useState(false)
+
+  // ─── Central de Micro-Módulos Isolados da Sofia ────────────────────────────
+  const [isolatedModules, setIsolatedModules] = useState<IsolatedModulesConfig>({
+    emailCorrection: true,
+    guestPhoneCapture: true,
+    vehicleCapture: true,
+    otaAutoLink: true,
+    fiscalMissingDoc: true,
+    npsAutoResponse: true,
+    arrivalEstimateCapture: true,
+    offlineNightTriage: true,
+    offlineNightTriageStart: "20:00",
+    offlineNightTriageEnd: "08:00"
+  })
+  const [savingIsolatedModuleKey, setSavingIsolatedModuleKey] = useState<string | null>(null)
 
   // ─── Central dos 7 Canais Independentes Z-API ────────────────────────────
   const [zapiChannels, setZapiChannels] = useState<Record<string, any>>({
@@ -1425,7 +1444,7 @@ export default function WhatsappAutomation() {
       label: "Modo Autônomo com Ações",
       badgeClass: "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800",
       dotClass: "bg-emerald-500 animate-ping",
-      description: `A Sofia opera com autonomia executiva via Function Calling. ${activeCount} de 5 ações permitidas no PMS e financeiro (disponibilidade, tarifas, pré-reserva, PIX e confirmação).`,
+      description: `A Sofia Geral opera com autonomia executiva via Function Calling (${activeCount} de ${BOT_ACTIONS_METADATA.length} ferramentas habilitadas no PMS).`,
       iconBg: "bg-emerald-100 dark:bg-emerald-900/40 text-emerald-600 dark:text-emerald-400"
     }
   }
@@ -1467,6 +1486,13 @@ export default function WhatsappAutomation() {
             if (Array.isArray(ra.whitelist)) {
               setResAssistantWhitelistInput(ra.whitelist.join(", "))
             }
+            if (Array.isArray(ra.blacklist)) {
+              setResAssistantBlacklistInput(ra.blacklist.join(", "))
+            }
+          }
+          const im = data.isolatedModules || data.aiConfig?.isolatedModules
+          if (im && typeof im === "object") {
+            setIsolatedModules(prev => ({ ...prev, ...im }))
           }
         }
         setGeminiStatus({
@@ -1666,10 +1692,7 @@ export default function WhatsappAutomation() {
     try {
       setSavingAiConfig(true)
       const payload = {
-        ...aiConfig,
-        testMode: aiTestModeOnly,
-        testModeOnly: aiTestModeOnly,
-        testAllowedPhones: aiTestAllowedPhones
+        ...aiConfig
       }
       const res = await fetch("/api/whatsapp/ai-config", {
         method: "POST",
@@ -1678,8 +1701,8 @@ export default function WhatsappAutomation() {
       })
       if (res.ok) {
         toast({
-          title: "Configurações da IA Salvas! 🤖✨",
-          description: `Modelo ${aiConfig.preferredModel || "gemini-3.8-flash"} e canal da IA atualizados com sucesso.`
+          title: "Ajustes da Sofia Geral salvos!",
+          description: `Modelo ${aiConfig.preferredModel || "gemini-3.8-flash"} e comportamento atualizados.`
         })
         fetchAiConfig()
         fetchZapiChannels()
@@ -1695,16 +1718,75 @@ export default function WhatsappAutomation() {
     }
   }
 
-  const handleSaveReservationAssistant = async () => {
+  const handleToggleGeneralSofiaEnabled = async (enabled: boolean) => {
+    setAiConfig((prev: any) => ({ ...prev, enabled }))
+    try {
+      const res = await fetch("/api/whatsapp/ai-config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled })
+      })
+      if (res.ok) {
+        toast({
+          title: enabled ? "Sofia Geral ativada" : "Sofia Geral desligada",
+          description: enabled
+            ? "O Concierge Completo (Canal #2) responderá conforme o Modo Teste/Produção configurado em Canais & Segurança."
+            : "A Sofia Geral está pausada; o Assistente de Reservas e os micro-módulos ligados continuam independentes."
+        })
+        fetchAiConfig()
+        fetchZapiChannels()
+      }
+    } catch (err: any) {
+      toast({ title: "Erro ao alternar Sofia Geral", description: err.message, variant: "destructive" })
+    }
+  }
+
+  const handleUpdateIsolatedModules = async (patch: Partial<IsolatedModulesConfig>, keyLabel?: string) => {
+    setIsolatedModules(prev => ({ ...prev, ...patch }))
+    setSavingIsolatedModuleKey(keyLabel || "batch")
+    try {
+      const res = await fetch("/api/whatsapp/isolated-modules", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch)
+      })
+      const data = await res.json()
+      if (res.ok && data.success) {
+        if (data.isolatedModules) {
+          setIsolatedModules(prev => ({ ...prev, ...data.isolatedModules }))
+        }
+        toast({
+          title: "Micro-módulo atualizado!",
+          description: "Alteração salva imediatamente no servidor."
+        })
+      } else {
+        toast({ title: "Erro ao atualizar micro-módulo", description: data.error || "Falha na requisição", variant: "destructive" })
+        fetchAiConfig()
+      }
+    } catch (err: any) {
+      toast({ title: "Erro ao atualizar micro-módulo", description: err.message, variant: "destructive" })
+      fetchAiConfig()
+    } finally {
+      setSavingIsolatedModuleKey(null)
+    }
+  }
+
+  const handleSaveReservationAssistant = async (overridePatch?: Record<string, any>) => {
     try {
       setSavingResAssistant(true)
       const parsedWhitelist = resAssistantWhitelistInput
         .split(/[,;\s\n]+/)
         .map(s => s.replace(/\D/g, ""))
         .filter(Boolean)
+      const parsedBlacklist = resAssistantBlacklistInput
+        .split(/[,;\s\n]+/)
+        .map(s => s.replace(/\D/g, ""))
+        .filter(Boolean)
       const payload = {
         ...reservationAssistantCfg,
-        whitelist: parsedWhitelist.length > 0 ? parsedWhitelist : ["22998505276"]
+        whitelist: parsedWhitelist.length > 0 ? parsedWhitelist : ["22998505276"],
+        blacklist: parsedBlacklist,
+        ...(overridePatch || {})
       }
       const res = await fetch("/api/whatsapp/reservation-assistant/config", {
         method: "POST",
@@ -1716,12 +1798,15 @@ export default function WhatsappAutomation() {
         if (data.reservationAssistant) {
           setReservationAssistantCfg(data.reservationAssistant)
           setResAssistantWhitelistInput((data.reservationAssistant.whitelist || ["22998505276"]).join(", "))
+          setResAssistantBlacklistInput((data.reservationAssistant.blacklist || []).join(", "))
         }
         toast({
-          title: payload.enabled ? "Assistente de Reservas Salvo e Ativo!" : "Assistente de Reservas Salvo (Pausado)",
-          description: payload.testMode
-            ? `Operando em Modo Teste independente (Whitelist: ${(payload.whitelist || []).join(", ")}).`
-            : "Operando em Produção independente da Sofia geral (24h)."
+          title: payload.enabled ? "Assistente de Reservas salvo e ATIVO!" : "Assistente de Reservas salvo (Desligado)",
+          description: payload.enabled
+            ? payload.testMode
+              ? `Operando em Modo Teste independente (Whitelist: ${(payload.whitelist || []).join(", ")}).`
+              : "Operando em Produção com prioridade para novas reservas."
+            : "O Assistente de Reservas está desligado."
         })
       } else {
         toast({ title: "Erro ao salvar Assistente de Reservas", description: data.error || "Falha na requisição", variant: "destructive" })
@@ -1734,18 +1819,40 @@ export default function WhatsappAutomation() {
   }
 
   const handleSimulateAi = async () => {
-    if (!simMessage.trim()) return
+    const trimmedMsg = simMessage.trim()
+    if (!trimmedMsg) return
     try {
       setSimulatingAi(true)
-      setSimResult(null)
+      const historyPayload = simHistory.map(h => ({ fromMe: h.fromMe, text: h.text }))
       const res = await fetch("/api/whatsapp/ai-simulate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: simMessage, phone: simPhone, mode: simMode })
+        body: JSON.stringify({
+          message: trimmedMsg,
+          phone: simPhone,
+          mode: simMode,
+          history: historyPayload
+        })
       })
       const data = await res.json()
       if (data.success) {
         setSimResult(data)
+        setSimHistory(prev => [
+          ...prev,
+          { fromMe: false, text: trimmedMsg },
+          {
+            fromMe: true,
+            text: data.replyText || "(sem texto)",
+            meta: {
+              activeResponder: data.activeResponder,
+              blockedByGate: Boolean(data.blockedByGate),
+              gateReason: data.gateEvaluation?.reason,
+              toolName: data.functionCall?.name || null,
+              modelUsed: data.modelUsed
+            }
+          }
+        ])
+        setSimMessage("")
       } else {
         toast({ title: "Erro na simulação", description: data.error || "Falha ao gerar resposta", variant: "destructive" })
       }
@@ -1765,9 +1872,9 @@ export default function WhatsappAutomation() {
         if (tabParam === "faq" || tabParam === "training" || tabParam === "demands_backlog") {
           setActiveTab("ai_hub")
           setAiSubTab("training")
-        } else if (tabParam === "ai_agent" || tabParam === "behavior") {
+        } else if (tabParam === "ai_agent" || tabParam === "behavior" || tabParam === "modules") {
           setActiveTab("ai_hub")
-          setAiSubTab("behavior")
+          setAiSubTab("modules")
         } else if (tabParam === "permissions" || tabParam === "actions" || tabParam === "bot_actions") {
           setActiveTab("ai_hub")
           setAiSubTab("permissions")
@@ -1776,6 +1883,12 @@ export default function WhatsappAutomation() {
           setAiSubTab("simulator")
         } else if (tabParam === "channels" || tabParam === "whitelist") {
           setActiveTab("channels")
+        } else if (tabParam === "queue") {
+          setActiveTab("queue_history")
+          setQueueSubTab("queue")
+        } else if (tabParam === "history") {
+          setActiveTab("queue_history")
+          setQueueSubTab("history")
         } else {
           setActiveTab(tabParam)
         }
@@ -2940,6 +3053,7 @@ export default function WhatsappAutomation() {
           deps={[
             activeTab,
             aiSubTab,
+            queueSubTab,
             queue,
             filteredQueue,
             history,
@@ -2957,142 +3071,117 @@ export default function WhatsappAutomation() {
             zapiChannels,
             botActionsSettings,
             pendingDemandsCount,
+            reservationAssistantCfg,
+            isolatedModules,
+            savingResAssistant,
+            savingIsolatedModuleKey,
+            simMode,
+            simPhone,
+            simMessage,
+            simResult,
+            simHistory,
           ]}
-          render={() => (
+          render={() => {
+            const guestScheduleCh = zapiChannels.guest_schedule || {}
+            const aiAgentCh = zapiChannels.ai_agent || {}
+            const generalSofiaOn = Boolean(aiConfig?.enabled) && aiAgentCh.enabled !== false
+            const generalSofiaTest = aiAgentCh.testMode !== undefined ? Boolean(aiAgentCh.testMode) : Boolean(aiConfig?.testModeOnly)
+            const activeMicroModulesCount = [
+              isolatedModules.emailCorrection,
+              isolatedModules.guestPhoneCapture,
+              isolatedModules.vehicleCapture,
+              isolatedModules.otaAutoLink,
+              isolatedModules.fiscalMissingDoc,
+              isolatedModules.npsAutoResponse,
+              isolatedModules.arrivalEstimateCapture,
+              isolatedModules.offlineNightTriage,
+            ].filter(Boolean).length
+
+            return (
             <>
         
-        {/* Header Superior */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b pb-5 min-w-0">
-          <div className="space-y-1 min-w-0">
-            <div className="flex items-start sm:items-center gap-3 min-w-0">
-              <div className="w-10 h-10 rounded-2xl bg-emerald-600 text-white flex items-center justify-center shadow-md shrink-0">
-                <MessageSquare className="w-5 h-5" />
-              </div>
-              <div className="min-w-0">
-                <h1 className="text-lg sm:text-2xl font-black tracking-tight text-foreground flex flex-wrap items-center gap-2 leading-tight">
-                  <span>Automação WhatsApp & Gatilhos</span>
-                  <Badge 
-                    variant="outline" 
-                    onClick={() => setLocation("/zapi-conexao")}
-                    title="Clique para configurar o Modo de Entrega em Conexão Z-API"
-                    className={`cursor-pointer text-[11px] sm:text-xs gap-1 transition-all ${
-                      (config.deliveryMode || "buttons") === "text_links"
-                        ? "border-amber-500 text-amber-700 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100"
-                        : "border-[#0F3D4C]/40 text-[#0F3D4C] bg-[#0F3D4C]/5 dark:border-[#C5A059]/40 dark:text-[#E5C98B] dark:bg-[#091E26] hover:bg-[#0F3D4C]/10"
-                    }`}
-                  >
-                    {(config.deliveryMode || "buttons") === "text_links" ? "💬 Texto com Links" : "🔘 Botões Interativos"}
-                  </Badge>
-                </h1>
-                <p className="text-xs md:text-sm text-muted-foreground">
-                  Régua completa de mensagens automáticas com botões, links de check-in, café e disparo antecipado.
-                </p>
-              </div>
+        {/* Header Executivo CorpFlats (Limpo, sem banners contraditórios) */}
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-border pb-4 min-w-0">
+          <div className="flex items-start sm:items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-2xl bg-[#091E26] border border-[#C5A059]/45 flex items-center justify-center shadow-sm shrink-0">
+              <CorpFlatsIcon className="w-6 h-6" />
+            </div>
+            <div className="min-w-0">
+              <h1 className="text-lg sm:text-2xl font-black tracking-tight text-[#091E26] dark:text-white flex flex-wrap items-center gap-2 leading-tight">
+                <span>Central WhatsApp & Sofia IA</span>
+                <Badge
+                  variant="outline"
+                  onClick={() => setLocation("/zapi-conexao")}
+                  title="Clique para configurar o Modo de Entrega em Conexão Z-API"
+                  className={`cursor-pointer text-[11px] gap-1 transition-all ${
+                    (config.deliveryMode || "buttons") === "text_links"
+                      ? "border-amber-500/60 text-amber-800 bg-amber-50 dark:bg-amber-950/40 dark:text-amber-300"
+                      : "border-[#C5A059]/50 text-[#0F3D4C] bg-[#0F3D4C]/5 dark:text-[#E5C98B] dark:bg-[#091E26]"
+                  }`}
+                >
+                  {(config.deliveryMode || "buttons") === "text_links" ? "Texto com Links" : "Botões Interativos"}
+                </Badge>
+              </h1>
+              <p className="text-xs text-muted-foreground mt-0.5">
+                Módulos isolados da Sofia, régua automática de reservas, mensagens rápidas e governança independente de canais.
+              </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
-            {/* Master Engine Switch */}
-            <div 
-              className={`flex items-center gap-2 px-3 py-1.5 rounded-full border text-xs font-semibold shadow-xs transition-colors ${
-                config.enabled 
-                  ? "bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-300"
-                  : "bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300"
-              }`}
-            >
-              <span className={`w-2 h-2 rounded-full ${config.enabled ? "bg-emerald-500 animate-pulse" : "bg-amber-500"}`} />
-              <span className="text-xs font-bold">
-                Motor: {config.enabled ? "ATIVADO" : "PAUSADO"}
-              </span>
-              <Switch 
-                checked={config.enabled}
-                onCheckedChange={handleToggleMasterEngine}
-                className="scale-75 data-[state=checked]:bg-emerald-600"
-              />
-            </div>
-
-            {/* Test Mode / Sandbox Switch */}
-            <div 
-              className={`flex items-center gap-2 px-3 py-1.5 rounded-full border text-xs font-semibold shadow-xs transition-colors ${
-                config.testModeOnly !== false 
-                  ? "bg-blue-50 dark:bg-blue-950/40 border-blue-300 dark:border-blue-700 text-blue-800 dark:text-blue-300"
-                  : "bg-red-50 dark:bg-red-950/40 border-red-300 dark:border-red-700 text-red-800 dark:text-red-300"
-              }`}
-            >
-              <ShieldCheck className={`w-3.5 h-3.5 ${config.testModeOnly !== false ? "text-blue-600" : "text-red-600"}`} />
-              <span className="text-xs font-bold">
-                {config.testModeOnly !== false ? "Modo Teste: ATIVO" : "Produção: HÓSPEDES"}
-              </span>
-              <Switch 
-                checked={config.testModeOnly !== false}
-                onCheckedChange={handleToggleTestMode}
-                disabled={togglingTestMode}
-                className="scale-75 data-[state=checked]:bg-blue-600"
-              />
-            </div>
-
-            {/* Status Z-API Badge */}
-            <div 
+            {/* Status Real da Conexão Z-API */}
+            <button
+              type="button"
               onClick={() => setLocation("/zapi-conexao")}
-              title="Clique para gerenciar a Conexão Z-API em Sistema & Integrações"
-              className="cursor-pointer flex items-center gap-2 px-3 py-1.5 rounded-full border text-xs font-semibold shadow-xs hover:bg-muted/50 transition-colors"
+              title="Gerenciar Conexão Z-API, QR Code e credenciais"
+              className="cursor-pointer flex items-center gap-2 px-3 py-1.5 rounded-xl border border-border bg-card text-xs font-semibold shadow-2xs hover:border-[#C5A059]/60 transition-colors"
             >
               {loadingStatus ? (
                 <>
                   <RefreshCw className="w-3.5 h-3.5 animate-spin text-muted-foreground" />
-                  <span className="text-muted-foreground">Checando Z-API...</span>
+                  <span className="text-muted-foreground">Z-API...</span>
                 </>
               ) : statusInfo?.connected ? (
                 <>
-                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
+                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
                   <span className="text-emerald-700 dark:text-emerald-400 font-bold">Z-API Conectado</span>
-                  {statusInfo.phone && <span className="text-muted-foreground text-[11px]">({statusInfo.phone})</span>}
+                  {statusInfo.phone && <span className="text-muted-foreground text-[11px] hidden sm:inline">({statusInfo.phone})</span>}
                 </>
               ) : config.instanceId ? (
                 <>
-                  <span className="w-2.5 h-2.5 rounded-full bg-amber-500" />
-                  <span className="text-amber-700 dark:text-amber-400">Aguardando Conexão / QR Code</span>
+                  <span className="w-2 h-2 rounded-full bg-amber-500" />
+                  <span className="text-amber-700 dark:text-amber-400 font-bold">Aguardando QR Code</span>
                 </>
               ) : (
                 <>
-                  <span className="w-2.5 h-2.5 rounded-full bg-rose-500" />
-                  <span className="text-rose-700 dark:text-rose-400">Z-API Não Configurada</span>
+                  <span className="w-2 h-2 rounded-full bg-rose-500" />
+                  <span className="text-rose-700 dark:text-rose-400 font-bold">Z-API Offline</span>
                 </>
               )}
-            </div>
+            </button>
 
-            <Button 
-              variant="outline" 
-              size="sm" 
-              className="gap-1.5 text-xs rounded-xl bg-amber-500/10 border-amber-300 dark:border-amber-800 text-amber-700 dark:text-amber-400 hover:bg-amber-500/20 font-semibold shadow-xs"
+            <Button
+              variant="outline"
+              size="sm"
+              className="gap-1.5 text-xs rounded-xl border-[#C5A059]/45 text-[#0F3D4C] dark:text-[#E5C98B] font-semibold"
               onClick={() => setLocation("/jornada-reservas")}
             >
-              <Workflow className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-              Mapa da Jornada (Fluxograma)
+              <Workflow className="w-3.5 h-3.5 text-[#C5A059]" />
+              Jornada
             </Button>
 
-            <Button 
-              size="sm" 
-              className="gap-1.5 text-xs rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold shadow-xs"
+            <Button
+              size="sm"
+              className="gap-1.5 text-xs rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40 font-bold"
               onClick={() => setLocation("/whatsapp-chat")}
             >
               <MessageSquare className="w-3.5 h-3.5" />
-              WhatsApp Web (Chat Ao Vivo)
+              Chat Ao Vivo
             </Button>
 
-            <Button 
-              variant="outline" 
-              size="sm" 
-              className="gap-1.5 text-xs rounded-xl"
-              onClick={() => setLocation("/zapi-conexao")}
-            >
-              <Smartphone className="w-3.5 h-3.5 text-emerald-600" />
-              Conexão Z-API
-            </Button>
-
-            <Button 
-              variant="outline" 
-              size="sm" 
+            <Button
+              variant="outline"
+              size="sm"
               className="gap-1.5 text-xs rounded-xl"
               onClick={() => {
                 setTestMessage(renderPreviewText(editingMessage))
@@ -3101,244 +3190,215 @@ export default function WhatsappAutomation() {
                 setTestModalOpen(true)
               }}
             >
-              <Zap className="w-3.5 h-3.5 text-amber-500 fill-amber-500" />
-              Disparo de Teste
+              <Zap className="w-3.5 h-3.5 text-[#C5A059]" />
+              Testar Envio
             </Button>
           </div>
         </div>
 
-        {/* Banner de Alerta quando Motor Geral estiver Desativado */}
-        {!config.enabled && (
-          <div className="p-4 rounded-2xl border border-amber-300 dark:border-amber-700 bg-amber-50/90 dark:bg-amber-950/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
-            <div className="flex items-center gap-3">
-              <div className="w-9 h-9 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0 shadow-xs">
-                <AlertCircle className="w-5 h-5" />
-              </div>
-              <div className="space-y-0.5">
-                <h4 className="text-sm font-bold text-amber-900 dark:text-amber-200">
-                  O Motor de Envio Automático de WhatsApp está PAUSADO
-                </h4>
-                <p className="text-xs text-amber-700 dark:text-amber-400">
-                  Mesmo que os gatilhos abaixo estejam ativados, as mensagens automáticas não serão enviadas até que o motor geral seja ligado.
-                </p>
-              </div>
-            </div>
-            <Button
-              size="sm"
-              onClick={() => handleToggleMasterEngine(true)}
-              className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold gap-1.5 shrink-0 shadow-xs"
-            >
-              <Zap className="w-3.5 h-3.5 fill-white" />
-              Ativar Motor de Envio Agora
-            </Button>
-          </div>
-        )}
-
-        {/* Banner do Modo de Teste / Sandbox */}
-        {config.testModeOnly !== false ? (
-          <div className="p-4 rounded-2xl border border-blue-300 dark:border-blue-800 bg-blue-50/90 dark:bg-blue-950/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
-            <div className="flex items-center gap-3">
-              <div className="w-9 h-9 rounded-xl bg-blue-600 text-white flex items-center justify-center shrink-0 shadow-xs">
-                <ShieldCheck className="w-5 h-5" />
-              </div>
-              <div className="space-y-0.5">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <h4 className="text-sm font-bold text-blue-950 dark:text-blue-100">
-                    Modo de Teste / Sandbox Ativo — Hóspedes Reais Protegidos
-                  </h4>
-                  <Badge className="bg-blue-200 text-blue-900 dark:bg-blue-900 dark:text-blue-100 text-[10px] font-bold">
-                    Whitelist Ativa
-                  </Badge>
-                </div>
-                <p className="text-xs text-blue-800 dark:text-blue-300">
-                  Nenhuma mensagem será enviada para hóspedes reais. Apenas o seu telefone (<strong>{config.testAllowedPhones || "22998505276"}</strong>) receberá disparos de teste e simulações.
-                  <span className="block mt-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
-                    🧹 As automações de Camareiras & Governança (resumos diários às 18:00, alertas e quinzena) continuam operando normalmente.
-                  </span>
-                </p>
-              </div>
-            </div>
-            <div className="flex items-center gap-2 shrink-0 self-end sm:self-auto">
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={handlePurgeRealGuests}
-                disabled={purgingRealGuests}
-                className="bg-white dark:bg-zinc-900 border-blue-300 dark:border-blue-700 text-blue-900 dark:text-blue-200 text-xs font-semibold gap-1.5 shadow-xs hover:bg-blue-100"
-              >
-                {purgingRealGuests ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5 text-red-500" />}
-                Limpar Fila de Hóspedes Reais
-              </Button>
-            </div>
-          </div>
-        ) : (
-          <div className="p-4 rounded-2xl border border-red-300 dark:border-red-800 bg-red-50/90 dark:bg-red-950/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
-            <div className="flex items-center gap-3">
-              <div className="w-9 h-9 rounded-xl bg-red-600 text-white flex items-center justify-center shrink-0 shadow-xs">
-                <AlertCircle className="w-5 h-5" />
-              </div>
-              <div className="space-y-0.5">
-                <h4 className="text-sm font-bold text-red-950 dark:text-red-100">
-                  ⚠️ ATENÇÃO: MODO PRODUÇÃO ATIVADO
-                </h4>
-                <p className="text-xs text-red-800 dark:text-red-300">
-                  O sistema enviará mensagens reais aos números de telefone dos hóspedes de acordo com as réguas programadas.
-                </p>
-              </div>
-            </div>
-            <Button
-              size="sm"
-              onClick={() => handleToggleTestMode(true)}
-              className="bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold gap-1.5 shrink-0 shadow-xs"
-            >
-              <ShieldCheck className="w-3.5 h-3.5" />
-              Ativar Modo de Teste Seguro
-            </Button>
-          </div>
-        )}
-
-        {/* Barra Resumo de Status dos 7 Canais Independentes Z-API */}
-        <div className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-card/90 shadow-2xs space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Sliders className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-              <span className="text-xs font-black tracking-tight text-foreground">
-                Governança Independente por Canal Z-API (7 Canais Isolados)
+        {/* Faixa Resumo Honesta (4 Pilares — Sem Contradições) */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab("ai_hub")
+              setAiSubTab("modules")
+            }}
+            className="p-3 rounded-xl border border-[#C5A059]/40 bg-card hover:border-[#C5A059] text-left transition-all cursor-pointer flex items-center justify-between gap-2 shadow-2xs"
+          >
+            <div className="min-w-0">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground block">
+                Sofia Reservas (Isolado)
               </span>
-              <Badge variant="outline" className="text-[10px] font-bold border-indigo-300 text-indigo-700 dark:text-indigo-300">
-                Isolamento de Modo Teste & Whitelist
-              </Badge>
+              <span className="text-xs font-extrabold text-foreground truncate block mt-0.5">
+                {reservationAssistantCfg.enabled
+                  ? reservationAssistantCfg.testMode
+                    ? "Ativo • Modo Teste"
+                    : "Ativo • Produção"
+                  : "Desligado"}
+              </span>
             </div>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => setActiveTab("channels")}
-              className="h-7 text-[11px] font-bold rounded-xl gap-1.5 border-indigo-300 text-indigo-700 hover:bg-indigo-50 dark:text-indigo-300 dark:border-indigo-800"
-            >
-              <Sliders className="w-3 h-3" />
-              Gerenciar os 7 Canais, Whitelist & Blacklist
-            </Button>
-          </div>
-          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2">
-            {[
-              { id: "guest_schedule", short: "📅 Régua Hóspedes" },
-              { id: "ai_agent", short: "🤖 IA Sofia & Fiscal" },
-              { id: "maids", short: "🧹 Camareiras" },
-              { id: "service_providers", short: "🔧 Prestadores (OS)" },
-              { id: "reception", short: "🏢 Recepção" },
-              { id: "stay_operations", short: "☕ Café & Achados" },
-              { id: "transactional_chat", short: "🔐 Chat & OTP" }
-            ].map(item => {
-              const ch = zapiChannels[item.id] || {}
-              const isEnabled = ch.enabled !== false
-              const isTest = Boolean(ch.testMode)
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setActiveTab("channels")}
-                  className={`p-2 rounded-xl border text-left transition-all cursor-pointer hover:shadow-xs ${
-                    !isEnabled
-                      ? "bg-slate-100/80 dark:bg-slate-900/60 border-slate-300 dark:border-slate-800 opacity-75"
-                      : isTest
-                      ? "bg-blue-50/70 dark:bg-blue-950/30 border-blue-300 dark:border-blue-800"
-                      : "bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-300 dark:border-emerald-800"
-                  }`}
-                >
-                  <div className="text-[11px] font-bold truncate text-foreground">{item.short}</div>
-                  <div className="flex items-center gap-1 mt-1">
-                    <span className={`w-1.5 h-1.5 rounded-full ${
-                      !isEnabled ? "bg-slate-400" : isTest ? "bg-blue-600 animate-pulse" : "bg-emerald-600"
-                    }`} />
-                    <span className={`text-[10px] font-bold ${
-                      !isEnabled
-                        ? "text-slate-600 dark:text-slate-400"
-                        : isTest
-                        ? "text-blue-700 dark:text-blue-300"
-                        : "text-emerald-700 dark:text-emerald-300"
-                    }`}>
-                      {!isEnabled ? "Pausado" : isTest ? "Modo Teste" : "Produção"}
-                    </span>
-                  </div>
-                </button>
-              )
-            })}
-          </div>
+            <span
+              className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                !reservationAssistantCfg.enabled
+                  ? "bg-slate-400"
+                  : reservationAssistantCfg.testMode
+                  ? "bg-amber-500 animate-pulse"
+                  : "bg-emerald-500 animate-pulse"
+              }`}
+            />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab("ai_hub")
+              setAiSubTab("modules")
+            }}
+            className="p-3 rounded-xl border border-border bg-card hover:border-[#C5A059]/60 text-left transition-all cursor-pointer flex items-center justify-between gap-2 shadow-2xs"
+          >
+            <div className="min-w-0">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground block">
+                Micro-Módulos Sofia
+              </span>
+              <span className="text-xs font-extrabold text-foreground truncate block mt-0.5">
+                {activeMicroModulesCount} de 8 ativos
+              </span>
+            </div>
+            <Badge variant="outline" className="text-[10px] font-bold border-[#C5A059]/50 text-[#0F3D4C] dark:text-[#E5C98B] shrink-0">
+              Isolados
+            </Badge>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab("ai_hub")
+              setAiSubTab("modules")
+            }}
+            className="p-3 rounded-xl border border-border bg-card hover:border-[#C5A059]/60 text-left transition-all cursor-pointer flex items-center justify-between gap-2 shadow-2xs"
+          >
+            <div className="min-w-0">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground block">
+                Sofia Geral (Canal #2)
+              </span>
+              <span className="text-xs font-extrabold text-foreground truncate block mt-0.5">
+                {!generalSofiaOn ? "Desligada" : generalSofiaTest ? "Modo Teste" : "Produção"}
+              </span>
+            </div>
+            <span
+              className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                !generalSofiaOn ? "bg-slate-400" : generalSofiaTest ? "bg-amber-500" : "bg-emerald-500"
+              }`}
+            />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab("channels")}
+            className="p-3 rounded-xl border border-border bg-card hover:border-[#C5A059]/60 text-left transition-all cursor-pointer flex items-center justify-between gap-2 shadow-2xs"
+          >
+            <div className="min-w-0">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground block">
+                Régua Hóspedes (Canal #1)
+              </span>
+              <span className="text-xs font-extrabold text-foreground truncate block mt-0.5">
+                {guestScheduleCh.enabled === false
+                  ? "Pausada"
+                  : guestScheduleCh.testMode
+                  ? "Modo Teste"
+                  : "Produção"}
+              </span>
+            </div>
+            <span
+              className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                guestScheduleCh.enabled === false
+                  ? "bg-slate-400"
+                  : guestScheduleCh.testMode
+                  ? "bg-amber-500"
+                  : "bg-emerald-500"
+              }`}
+            />
+          </button>
         </div>
 
-        {/* Tabs Principais Unificadas (6 Abas Limpas) */}
-        <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-6">
-          <TabsList className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 w-full md:w-auto rounded-xl p-1 bg-muted/60">
-            <TabsTrigger value="ai_hub" className="rounded-lg text-xs font-bold gap-1.5 relative">
-              <Bot className="w-3.5 h-3.5 text-blue-500" />
-              <span>🤖 Agente Sofia (IA)</span>
+        {/* Navegação Principal — 5 Abas Limpas em Linha Única (WCAG: indicador de borda + cor) */}
+        <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-5">
+          <TabsList className="flex flex-nowrap overflow-x-auto no-scrollbar w-full justify-start gap-1 rounded-xl p-1 bg-[#F8FAFC] dark:bg-[#091E26]/80 border border-border h-auto">
+            <TabsTrigger
+              value="ai_hub"
+              className="shrink-0 rounded-lg px-3.5 py-2 text-xs font-bold gap-1.5 border-b-2 border-transparent data-[state=active]:border-[#C5A059] data-[state=active]:bg-[#091E26] data-[state=active]:text-[#E5C98B] transition-all"
+            >
+              <Bot className="w-3.5 h-3.5" />
+              <span>Sofia IA & Módulos</span>
               {pendingDemandsCount > 0 && (
-                <span className="ml-1 px-1.5 py-0.2 text-[10px] rounded-full bg-amber-600 text-white font-black" title="Demandas/Perguntas pendentes">
+                <span className="ml-0.5 px-1.5 py-0.2 text-[10px] rounded-full bg-[#C5A059] text-[#091E26] font-black" title="Demandas/Perguntas pendentes">
                   {pendingDemandsCount}
                 </span>
               )}
             </TabsTrigger>
-            <TabsTrigger value="channels" className="rounded-lg text-xs font-bold gap-1.5 relative">
-              <Sliders className="w-3.5 h-3.5 text-indigo-500" />
-              <span>🎛️ Canais & Whitelist</span>
-              <span className="ml-1 px-1.5 py-0.2 text-[10px] rounded-full bg-indigo-600 text-white font-black">
-                7
-              </span>
+            <TabsTrigger
+              value="rules"
+              className="shrink-0 rounded-lg px-3.5 py-2 text-xs font-bold gap-1.5 border-b-2 border-transparent data-[state=active]:border-[#C5A059] data-[state=active]:bg-[#091E26] data-[state=active]:text-[#E5C98B] transition-all"
+            >
+              <Zap className="w-3.5 h-3.5" />
+              <span>Régua Automática</span>
             </TabsTrigger>
-            <TabsTrigger value="rules" className="rounded-lg text-xs font-bold gap-1.5">
-              <Zap className="w-3.5 h-3.5 text-amber-500" />
-              ⚡ Régua Automática
-            </TabsTrigger>
-            <TabsTrigger value="quick_messages" className="rounded-lg text-xs font-bold gap-1.5 relative">
-              <MessageSquare className="w-3.5 h-3.5 text-emerald-500" />
-              💬 Mensagens Rápidas
-              <span className="ml-1 px-1.5 py-0.2 text-[10px] rounded-full bg-emerald-600 text-white font-black">
+            <TabsTrigger
+              value="quick_messages"
+              className="shrink-0 rounded-lg px-3.5 py-2 text-xs font-bold gap-1.5 border-b-2 border-transparent data-[state=active]:border-[#C5A059] data-[state=active]:bg-[#091E26] data-[state=active]:text-[#E5C98B] transition-all"
+            >
+              <MessageSquare className="w-3.5 h-3.5" />
+              <span>Mensagens Rápidas</span>
+              <span className="ml-0.5 px-1.5 py-0.2 text-[10px] rounded-full bg-[#0F3D4C]/15 text-[#0F3D4C] dark:bg-[#C5A059]/20 dark:text-[#E5C98B] font-black">
                 {enabledQuickMessagesCount}
               </span>
             </TabsTrigger>
-            <TabsTrigger value="queue" className="rounded-lg text-xs font-bold gap-1.5 relative">
-              <Clock className="w-3.5 h-3.5 text-purple-500" />
-              🕒 Fila de Envios
+            <TabsTrigger
+              value="channels"
+              className="shrink-0 rounded-lg px-3.5 py-2 text-xs font-bold gap-1.5 border-b-2 border-transparent data-[state=active]:border-[#C5A059] data-[state=active]:bg-[#091E26] data-[state=active]:text-[#E5C98B] transition-all"
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <span>Canais & Segurança</span>
+              <span className="ml-0.5 px-1.5 py-0.2 text-[10px] rounded-full bg-[#0F3D4C]/15 text-[#0F3D4C] dark:bg-[#C5A059]/20 dark:text-[#E5C98B] font-black">
+                7
+              </span>
+            </TabsTrigger>
+            <TabsTrigger
+              value="queue_history"
+              className="shrink-0 rounded-lg px-3.5 py-2 text-xs font-bold gap-1.5 border-b-2 border-transparent data-[state=active]:border-[#C5A059] data-[state=active]:bg-[#091E26] data-[state=active]:text-[#E5C98B] transition-all"
+            >
+              <Clock className="w-3.5 h-3.5" />
+              <span>Fila & Histórico</span>
               {scheduledQueueCount > 0 && (
-                <span className="ml-1 px-1.5 py-0.2 text-[10px] rounded-full bg-purple-600 text-white font-black">
+                <span className="ml-0.5 px-1.5 py-0.2 text-[10px] rounded-full bg-[#C5A059] text-[#091E26] font-black">
                   {scheduledQueueCount}
                 </span>
               )}
             </TabsTrigger>
-            <TabsTrigger value="history" className="rounded-lg text-xs font-bold gap-1.5">
-              <CheckCheck className="w-3.5 h-3.5 text-emerald-500" />
-              ✅ Histórico
-            </TabsTrigger>
           </TabsList>
 
           {/* ════════════════════════════════════════════════════════════════════
-              ABA NOVA: CENTRAL DE GOVERNANÇA DOS 7 CANAIS, WHITELIST & BLACKLIST
+              ABA: CANAIS & SEGURANÇA (FONTE ÚNICA PARA OS 7 CANAIS Z-API)
           ════════════════════════════════════════════════════════════════════ */}
-          <TabsContent value="channels" className="space-y-6 animate-in fade-in-50 duration-200">
-            <Card className="border-indigo-200 dark:border-indigo-900/60 bg-gradient-to-br from-indigo-50/50 via-background to-background shadow-xs">
-              <CardHeader className="pb-3 border-b">
+          <TabsContent value="channels" className="space-y-5 animate-in fade-in-50 duration-200">
+            <Card className="border border-[#C5A059]/40 rounded-2xl shadow-xs overflow-hidden">
+              <CardHeader className="pb-3 border-b bg-gradient-to-r from-[#091E26] to-[#0F3D4C] text-white">
                 <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
                   <div className="space-y-1">
-                    <CardTitle className="text-base sm:text-lg font-black flex items-center gap-2 text-indigo-950 dark:text-indigo-100">
-                      <ShieldCheck className="w-5 h-5 text-indigo-600" />
-                      Central de Governança dos 7 Canais Independentes Z-API
+                    <CardTitle className="text-base sm:text-lg font-extrabold flex items-center gap-2 text-white">
+                      <ShieldCheck className="w-5 h-5 text-[#C5A059]" />
+                      Canais Z-API, Modo Teste, Whitelist & Blacklist (Fonte Única)
                     </CardTitle>
-                    <CardDescription className="text-xs leading-relaxed">
-                      Cada canal possui seu próprio interruptor <strong>Ativo/Pausado</strong>, seu próprio <strong>Modo Teste vs. Produção</strong>, sua <strong>Whitelist</strong> e sua <strong>Blacklist</strong>. Colocar a <em>Régua de Hóspedes</em> ou a <em>IA Sofia</em> em Modo Teste <strong>não bloqueia</strong> os envios de <em>Camareiras</em> ou <em>Prestadores de Serviço</em>.
+                    <CardDescription className="text-xs text-slate-200/85 leading-relaxed">
+                      Cada um dos 7 canais abaixo é 100% independente. O <strong>Assistente de Reservas (Sofia Reservas)</strong> possui seu próprio Modo Teste e Whitelist dedicados na aba <em>Sofia IA & Módulos</em>.
                     </CardDescription>
                   </div>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={fetchZapiChannels}
-                    disabled={loadingChannels}
-                    className="h-8 text-xs font-bold gap-1.5 shrink-0"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${loadingChannels ? "animate-spin" : ""}`} />
-                    Atualizar Canais
-                  </Button>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={handlePurgeRealGuests}
+                      disabled={purgingRealGuests}
+                      className="h-8 text-xs font-bold gap-1.5 bg-white/10 hover:bg-white/20 text-white border-white/25"
+                      title="Cancela disparos agendados na fila para hóspedes reais"
+                    >
+                      {purgingRealGuests ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5 text-[#E5C98B]" />}
+                      Limpar Fila Reais
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={fetchZapiChannels}
+                      disabled={loadingChannels}
+                      className="h-8 text-xs font-bold gap-1.5 bg-white/10 hover:bg-white/20 text-white border-white/25"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${loadingChannels ? "animate-spin" : ""}`} />
+                      Atualizar
+                    </Button>
+                  </div>
                 </div>
               </CardHeader>
               <CardContent className="p-4 sm:p-6">
@@ -3676,214 +3736,305 @@ export default function WhatsappAutomation() {
           </TabsContent>
 
           {/* ════════════════════════════════════════════════════════════════════
-              ABA 0: HUB CENTRAL UNIFICADO DO AGENTE SOFIA (IA)
+              ABA PRINCIPAL: SOFIA IA & MÓDULOS (ORGANIZADA, SEM DUPLICIDADE)
           ════════════════════════════════════════════════════════════════════ */}
-          <TabsContent value="ai_hub" className="space-y-6">
-            {/* Top Status & Overview Banner (4 Cards) */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-              <Card className="border-blue-200 dark:border-blue-900/60 bg-blue-50/50 dark:bg-blue-950/20 shadow-xs">
-                <CardHeader className="p-4 pb-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-blue-700 dark:text-blue-300 flex items-center gap-1.5">
-                      <Bot className="w-4 h-4 text-blue-600" />
-                      1. Motor IA Sofia
-                    </span>
-                    <Badge variant={aiConfig.enabled ? "default" : "secondary"} className={aiConfig.enabled ? "bg-emerald-600 text-white" : ""}>
-                      {aiConfig.enabled ? "Ativo" : "Pausado"}
-                    </Badge>
-                  </div>
-                </CardHeader>
-                <CardContent className="p-4 pt-1">
-                  <p className="text-sm font-black text-slate-900 dark:text-slate-100">
-                    {aiConfig.agentName || "Sofia"}
-                  </p>
-                  <p className="text-xs text-muted-foreground">
-                    Canal #2 • Independente da Régua
-                  </p>
-                </CardContent>
-              </Card>
+          <TabsContent value="ai_hub" className="space-y-5">
+            {/* Sub-navegação em Linha Única (Padrão CorpFlats + Borda Inferior Ativa) */}
+            <div className="flex flex-nowrap overflow-x-auto no-scrollbar items-center gap-1.5 p-1.5 bg-[#F8FAFC] dark:bg-[#091E26]/80 rounded-2xl border border-border shadow-2xs">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => setAiSubTab("modules")}
+                className={`shrink-0 text-xs font-bold rounded-xl gap-2 border-b-2 transition-all ${
+                  aiSubTab === "modules"
+                    ? "bg-[#091E26] text-[#E5C98B] border-[#C5A059] hover:bg-[#091E26] hover:text-[#E5C98B]"
+                    : "border-transparent text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                <Sliders className="w-3.5 h-3.5" />
+                Módulos & Ativação
+              </Button>
 
-              <Card className="border-purple-200 dark:border-purple-900/60 bg-purple-50/50 dark:bg-purple-950/20 shadow-xs">
-                <CardHeader className="p-4 pb-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-purple-700 dark:text-purple-300 flex items-center gap-1.5">
-                      <Sparkles className="w-4 h-4 text-purple-600" />
-                      Modelo LLM Principal
-                    </span>
-                    <Badge variant="outline" className={geminiStatus.configured ? "border-emerald-500 text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60" : "border-amber-500 text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/60"}>
-                      {geminiStatus.configured ? "Google Gemini" : "Heurístico Local"}
-                    </Badge>
-                  </div>
-                </CardHeader>
-                <CardContent className="p-4 pt-1">
-                  <p className="text-sm font-black text-slate-900 dark:text-slate-100">
-                    {aiConfig.preferredModel || geminiStatus.model || "gemini-3.8-flash"}
-                  </p>
-                  <p className="text-xs text-muted-foreground">
-                    Roteamento econômico + Cache implícito ativo
-                  </p>
-                </CardContent>
-              </Card>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => setAiSubTab("simulator")}
+                className={`shrink-0 text-xs font-bold rounded-xl gap-2 border-b-2 transition-all ${
+                  aiSubTab === "simulator"
+                    ? "bg-[#091E26] text-[#E5C98B] border-[#C5A059] hover:bg-[#091E26] hover:text-[#E5C98B]"
+                    : "border-transparent text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                <Play className="w-3.5 h-3.5" />
+                Simulador & Diagnóstico
+              </Button>
 
-              <Card className="border-amber-200 dark:border-amber-900/60 bg-amber-50/50 dark:bg-amber-950/20 shadow-xs">
-                <CardHeader className="p-4 pb-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-amber-700 dark:text-amber-300 flex items-center gap-1.5">
-                      <ShieldCheck className="w-4 h-4 text-amber-600" />
-                      2. Ambiente da IA
-                    </span>
-                    <Badge variant={aiTestModeOnly ? "outline" : "default"} className={aiTestModeOnly ? "border-amber-500 text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/60 font-bold" : "bg-emerald-600 text-white font-bold"}>
-                      {aiTestModeOnly ? "Modo Teste (IA)" : "Produção (IA)"}
-                    </Badge>
-                  </div>
-                </CardHeader>
-                <CardContent className="p-4 pt-1">
-                  <p className="text-sm font-black text-slate-900 dark:text-slate-100">
-                    {aiTestModeOnly ? "Apenas Whitelist da IA" : "Todos os Contatos"}
-                  </p>
-                  <p className="text-xs text-muted-foreground truncate" title={aiTestAllowedPhones}>
-                    {aiTestModeOnly ? (aiTestAllowedPhones || "22998505276") : "Hóspedes e leads reais liberados"}
-                  </p>
-                </CardContent>
-              </Card>
-
-              {/* Card 4: Indicador Tri-modal de Status Operacional */}
-              {(() => {
-                const mode = getBotOperationalMode()
-                const activeCount = Object.values(botActionsSettings.allowedActions || {}).filter(Boolean).length
-                return (
-                  <Card className="border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/50 dark:bg-emerald-950/20 shadow-xs">
-                    <CardHeader className="p-4 pb-2">
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
-                          <Zap className="w-4 h-4 text-emerald-600" />
-                          Modo Operacional
-                        </span>
-                        <Badge variant="outline" className={`font-bold text-[10px] ${mode.badgeClass}`}>
-                          {mode.label}
-                        </Badge>
-                      </div>
-                    </CardHeader>
-                    <CardContent className="p-4 pt-1">
-                      <div className="flex items-center gap-1.5">
-                        <span className={`inline-block w-2.5 h-2.5 rounded-full ${mode.dotClass}`} />
-                        <p className="text-sm font-black text-slate-900 dark:text-slate-100">
-                          {mode.label}
-                        </p>
-                      </div>
-                      <p className="text-xs text-muted-foreground">
-                        {mode.type === "autonomous"
-                          ? `${activeCount} de 5 ações ativas no PMS`
-                          : mode.type === "responder"
-                          ? "FAQ puro • Sem acesso ao PMS"
-                          : "Instância offline ou pausada"}
-                      </p>
-                    </CardContent>
-                  </Card>
-                )
-              })()}
-            </div>
-
-            {/* ════════════════════════════════════════════════════════════════════
-                SUB-NAVEGAÇÃO DO HUB SOFIA (Pills Compactas & Intuitivas)
-            ════════════════════════════════════════════════════════════════════ */}
-            <div className="flex flex-wrap items-center justify-between gap-3 p-1.5 bg-slate-100/90 dark:bg-slate-900/90 rounded-2xl border shadow-xs">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <Button
-                  type="button"
-                  variant={aiSubTab === "training" ? "default" : "ghost"}
-                  size="sm"
-                  onClick={() => setAiSubTab("training")}
-                  className={`text-xs font-bold rounded-xl gap-2 transition-all ${
-                    aiSubTab === "training" 
-                      ? "bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs" 
-                      : "text-slate-600 dark:text-slate-400 hover:text-foreground"
-                  }`}
-                >
-                  <HelpCircle className="w-3.5 h-3.5" />
-                  📚 Base & Treinamento
-                  {pendingDemandsCount > 0 && (
-                    <span className="ml-0.5 px-1.5 py-0.2 text-[9px] rounded-full bg-amber-500 text-white font-black">
-                      {pendingDemandsCount}
-                    </span>
-                  )}
-                </Button>
-
-                <Button
-                  type="button"
-                  variant={aiSubTab === "behavior" ? "default" : "ghost"}
-                  size="sm"
-                  onClick={() => setAiSubTab("behavior")}
-                  className={`text-xs font-bold rounded-xl gap-2 transition-all ${
-                    aiSubTab === "behavior" 
-                      ? "bg-blue-600 hover:bg-blue-700 text-white shadow-xs" 
-                      : "text-slate-600 dark:text-slate-400 hover:text-foreground"
-                  }`}
-                >
-                  <Sliders className="w-3.5 h-3.5" />
-                  ⚙️ Comportamento, Modelo & Diretrizes
-                  {developerGuidelines.length > 0 && (
-                    <span className="ml-0.5 px-1.5 py-0.2 text-[9px] rounded-full bg-purple-500 text-white font-black">
-                      {developerGuidelines.length}
-                    </span>
-                  )}
-                </Button>
-
-                <Button
-                  type="button"
-                  variant={aiSubTab === "permissions" ? "default" : "ghost"}
-                  size="sm"
-                  onClick={() => setAiSubTab("permissions")}
-                  className={`text-xs font-bold rounded-xl gap-2 transition-all ${
-                    aiSubTab === "permissions" 
-                      ? "bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs" 
-                      : "text-slate-600 dark:text-slate-400 hover:text-foreground"
-                  }`}
-                >
-                  <ShieldCheck className="w-3.5 h-3.5" />
-                  🔑 Ações no Sistema (PMS)
-                  <span className={`ml-0.5 px-1.5 py-0.2 text-[9px] rounded-full font-black ${
-                    botActionsSettings.apiActionsEnabled ? "bg-emerald-500 text-white" : "bg-amber-500 text-white"
-                  }`}>
-                    {botActionsSettings.apiActionsEnabled ? `${Object.values(botActionsSettings.allowedActions || {}).filter(Boolean).length}/${BOT_ACTIONS_METADATA.length}` : "OFF"}
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => setAiSubTab("training")}
+                className={`shrink-0 text-xs font-bold rounded-xl gap-2 border-b-2 transition-all ${
+                  aiSubTab === "training"
+                    ? "bg-[#091E26] text-[#E5C98B] border-[#C5A059] hover:bg-[#091E26] hover:text-[#E5C98B]"
+                    : "border-transparent text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                <HelpCircle className="w-3.5 h-3.5" />
+                Conhecimento & Regras
+                {(pendingDemandsCount > 0 || developerGuidelines.length > 0) && (
+                  <span className="ml-0.5 px-1.5 py-0.2 text-[9px] rounded-full bg-[#C5A059] text-[#091E26] font-black">
+                    {pendingDemandsCount > 0 ? pendingDemandsCount : developerGuidelines.length}
                   </span>
-                </Button>
+                )}
+              </Button>
 
-                <Button
-                  type="button"
-                  variant={aiSubTab === "simulator" ? "default" : "ghost"}
-                  size="sm"
-                  onClick={() => setAiSubTab("simulator")}
-                  className={`text-xs font-bold rounded-xl gap-2 transition-all ${
-                    aiSubTab === "simulator" 
-                      ? "bg-violet-600 hover:bg-violet-700 text-white shadow-xs" 
-                      : "text-slate-600 dark:text-slate-400 hover:text-foreground"
-                  }`}
-                >
-                  <Play className="w-3.5 h-3.5" />
-                  🧪 Simulador ao Vivo
-                </Button>
-              </div>
-
-              <div className="hidden md:flex items-center gap-2 pr-2 text-[11px] text-muted-foreground font-medium">
-                <span className="inline-block w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                <span>Sofia IA • Atendimento Inteligente</span>
-              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => setAiSubTab("permissions")}
+                className={`shrink-0 text-xs font-bold rounded-xl gap-2 border-b-2 transition-all ${
+                  aiSubTab === "permissions"
+                    ? "bg-[#091E26] text-[#E5C98B] border-[#C5A059] hover:bg-[#091E26] hover:text-[#E5C98B]"
+                    : "border-transparent text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                Permissões PMS (Sofia Geral)
+                <span className={`ml-0.5 px-1.5 py-0.2 text-[9px] rounded-full font-black ${
+                  botActionsSettings.apiActionsEnabled ? "bg-emerald-500 text-white" : "bg-amber-500 text-white"
+                }`}>
+                  {botActionsSettings.apiActionsEnabled ? `${Object.values(botActionsSettings.allowedActions || {}).filter(Boolean).length}/${BOT_ACTIONS_METADATA.length}` : "OFF"}
+                </span>
+              </Button>
             </div>
 
-            {/* SUB-ABA 1: BASE DE CONHECIMENTO & TREINAMENTO (3 BLOCOS LIMPOS + FAQ + DEMANDAS) */}
+            {/* SUB-ABA 1 (PADRÃO): CENTRAL DE MÓDULOS ISOLADOS + ASSISTENTE DE RESERVAS + SOFIA GERAL */}
+            {aiSubTab === "modules" && (
+              <SofiaModulesHub
+                reservationAssistantCfg={reservationAssistantCfg}
+                setReservationAssistantCfg={setReservationAssistantCfg}
+                resAssistantWhitelistInput={resAssistantWhitelistInput}
+                setResAssistantWhitelistInput={setResAssistantWhitelistInput}
+                resAssistantBlacklistInput={resAssistantBlacklistInput}
+                setResAssistantBlacklistInput={setResAssistantBlacklistInput}
+                savingResAssistant={savingResAssistant}
+                onSaveReservationAssistant={handleSaveReservationAssistant}
+                isolatedModules={isolatedModules}
+                savingIsolatedModuleKey={savingIsolatedModuleKey}
+                onUpdateIsolatedModules={handleUpdateIsolatedModules}
+                aiConfig={aiConfig}
+                setAiConfig={setAiConfig}
+                aiChannel={aiAgentCh}
+                savingAiConfig={savingAiConfig}
+                onToggleGeneralSofiaEnabled={handleToggleGeneralSofiaEnabled}
+                onSaveAiConfig={handleSaveAiConfig}
+                rawAutomationNumInputs={rawAutomationNumInputs}
+                setRawAutomationNumInputs={setRawAutomationNumInputs}
+                onOpenSimulator={(mode, sampleMsg) => {
+                  setSimMode(mode)
+                  if (sampleMsg) setSimMessage(sampleMsg)
+                  setAiSubTab("simulator")
+                }}
+                onGoToChannels={() => setActiveTab("channels")}
+              />
+            )}
+
+            {/* SUB-ABA 2: SIMULADOR & DIAGNÓSTICO MULTI-TURN */}
+            {aiSubTab === "simulator" && (
+              <SofiaSimulatorPanel
+                simMode={simMode}
+                setSimMode={setSimMode}
+                simPhone={simPhone}
+                setSimPhone={setSimPhone}
+                simMessage={simMessage}
+                setSimMessage={setSimMessage}
+                simulatingAi={simulatingAi}
+                simResult={simResult}
+                simHistory={simHistory}
+                onSimulate={handleSimulateAi}
+                onClearHistory={() => {
+                  setSimHistory([])
+                  setSimResult(null)
+                }}
+              />
+            )}
+
+            {/* SUB-ABA 3: CONHECIMENTO & REGRAS UNIFICADO (DIRETRIZES + 3 BLOCOS + FAQ + DEMANDAS) */}
             {aiSubTab === "training" && (
               <div className="space-y-6 animate-in fade-in-50 duration-200">
-                <Card className="border-indigo-200 dark:border-indigo-900/60 bg-gradient-to-br from-indigo-50/40 via-background to-background shadow-xs">
-                  <CardHeader className="pb-3 border-b">
+                {/* Central de Diretrizes (movida de Comportamento para cá — sem fragmentação!) */}
+                <Card className="border border-[#C5A059]/35 rounded-2xl shadow-xs overflow-hidden">
+                  <CardHeader className="pb-3 border-b bg-[#F8FAFC] dark:bg-[#091E26]/40">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <CardTitle className="text-base font-extrabold flex items-center gap-2 text-[#091E26] dark:text-[#E5C98B]">
+                            <Sparkles className="w-4 h-4 text-[#C5A059]" />
+                            Central de Diretrizes da Sofia
+                          </CardTitle>
+                          <Badge variant="outline" className="bg-[#0F3D4C]/10 text-[#0F3D4C] dark:bg-[#C5A059]/15 dark:text-[#E5C98B] border-[#C5A059]/40 text-[10px] font-bold">
+                            {activeGuidelinesCount} Ativas de {developerGuidelines.length}
+                          </Badge>
+                        </div>
+                        <CardDescription className="text-xs">
+                          Regras de comportamento: o que a Sofia <strong>SEMPRE deve fazer</strong>, <strong>NUNCA deve fazer</strong>, <strong>Tom & Tratamento</strong> e <strong>Fatos Operacionais</strong>.
+                        </CardDescription>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={handleQuickAddFormalVocative}
+                          disabled={savingGuideline}
+                          className="h-8 text-xs font-bold border-[#C5A059]/50 text-[#0F3D4C] dark:text-[#E5C98B] gap-1.5 cursor-pointer"
+                        >
+                          + Regra "Sr. / Sra."
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          onClick={() => handleOpenAddGuidelineModal("always_do")}
+                          className="h-8 text-xs font-bold bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40 gap-1.5 cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          Nova Diretriz
+                        </Button>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 pt-3">
+                      {[
+                        { id: "all", label: `Todas (${developerGuidelines.length})` },
+                        { id: "always_do", label: "Sempre fazer" },
+                        { id: "never_do", label: "Nunca fazer" },
+                        { id: "persona_treatment", label: "Tom & Tratamento" },
+                        { id: "factual", label: "Fatos & Regras" }
+                      ].map(cat => (
+                        <button
+                          key={cat.id}
+                          type="button"
+                          onClick={() => setGuidelineFilterCategory(cat.id)}
+                          className={`px-2.5 py-1 rounded-xl text-[11px] font-bold border transition-all cursor-pointer ${
+                            guidelineFilterCategory === cat.id
+                              ? "bg-[#091E26] text-[#E5C98B] border-[#C5A059]"
+                              : "bg-background text-muted-foreground border-border hover:border-[#C5A059]/60"
+                          }`}
+                        >
+                          {cat.label}
+                        </button>
+                      ))}
+                    </div>
+                  </CardHeader>
+                  <CardContent className="space-y-3 pt-4">
+                    {loadingGuidelines ? (
+                      <div className="p-4 text-center text-xs text-muted-foreground flex items-center justify-center gap-2">
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                        Carregando diretrizes...
+                      </div>
+                    ) : developerGuidelines.length === 0 ? (
+                      <div className="p-4 text-center rounded-xl border border-dashed border-border text-xs text-muted-foreground space-y-1">
+                        <p className="font-semibold text-foreground">Nenhuma diretriz cadastrada</p>
+                        <p className="text-[11px]">Clique em <strong>+ Nova Diretriz</strong> acima para orientar a Sofia.</p>
+                      </div>
+                    ) : (
+                      <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+                        {filteredDeveloperGuidelines.map((guide: any, idx: number) => {
+                          const guideId = guide.id || String(idx)
+                          const ruleText = guide.rule || guide.text || ""
+                          const isGuideActive = guide.enabled !== false && guide.active !== false
+                          const normCat = guide.category === "tone" ? "persona_treatment" : (guide.category || "factual")
+                          const catBadge =
+                            normCat === "always_do"
+                              ? { label: "Sempre Fazer", cls: "bg-emerald-100 text-emerald-800 border-emerald-200" }
+                              : normCat === "never_do"
+                              ? { label: "Nunca Fazer", cls: "bg-rose-100 text-rose-800 border-rose-200" }
+                              : normCat === "persona_treatment"
+                              ? { label: "Tom & Tratamento", cls: "bg-amber-100 text-amber-900 border-amber-200" }
+                              : { label: "Fato / Regra", cls: "bg-[#0F3D4C]/10 text-[#0F3D4C] border-[#0F3D4C]/25" }
+                          return (
+                            <div
+                              key={guideId}
+                              className={`p-3 rounded-xl border flex items-start justify-between gap-3 transition-all ${
+                                isGuideActive
+                                  ? "bg-card border-border hover:border-[#C5A059]/60"
+                                  : "bg-muted/40 border-dashed border-border opacity-65"
+                              }`}
+                            >
+                              <div className="space-y-1 flex-1 min-w-0">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <Badge variant="outline" className={`${catBadge.cls} text-[9px] font-bold`}>
+                                    {catBadge.label}
+                                  </Badge>
+                                  {!isGuideActive && <Badge variant="secondary" className="text-[9px]">Pausada</Badge>}
+                                </div>
+                                <p className="text-xs font-semibold text-foreground leading-relaxed">{ruleText}</p>
+                                {guide.sample && (
+                                  <p className="text-[11px] text-muted-foreground italic">Amostra: "{guide.sample}"</p>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <Switch
+                                  checked={isGuideActive}
+                                  onCheckedChange={(val) => handleToggleGuidelineActive(guide, val)}
+                                  className="scale-75 data-[state=checked]:bg-emerald-600"
+                                />
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={() => handleOpenEditGuidelineModal(guide)}
+                                  className="h-7 w-7 p-0 text-[#0F3D4C] dark:text-[#E5C98B]"
+                                  title="Editar"
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" />
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={() => {
+                                    setSimMode("general")
+                                    handleTestGuidelineInSimulator(guide)
+                                  }}
+                                  className="h-7 w-7 p-0 text-[#0F3D4C] dark:text-[#E5C98B]"
+                                  title="Testar no Simulador"
+                                >
+                                  <Play className="w-3.5 h-3.5" />
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={() => handleDeleteGuideline(guideId)}
+                                  className="h-7 w-7 p-0 text-rose-600"
+                                  title="Excluir"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </Button>
+                              </div>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </CardContent>
+                </Card>
+
+                <Card className="border border-border rounded-2xl shadow-xs overflow-hidden">
+                  <CardHeader className="pb-3 border-b bg-[#F8FAFC] dark:bg-[#091E26]/40">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div>
-                        <CardTitle className="text-base font-black flex items-center gap-2 text-indigo-950 dark:text-indigo-100">
-                          <Sparkles className="w-4 h-4 text-indigo-600" />
-                          Arquitetura de Treinamento em 3 Blocos Limpos (Zero Textos Engessados)
+                        <CardTitle className="text-base font-extrabold flex items-center gap-2 text-[#091E26] dark:text-[#E5C98B]">
+                          <Sparkles className="w-4 h-4 text-[#C5A059]" />
+                          Base de Treinamento em 3 Blocos (Fichas, Fatos & Clichês)
                         </CardTitle>
                         <CardDescription className="text-xs">
-                          Alimente os fatos puros e exemplos de tom humano para a Sofia consultar em tempo real sem soar robótica.
+                          Fatos operacionais da propriedade e exemplos de tom humano consultados pela Sofia Geral (os detalhes individuais dos 19 flats vêm automaticamente do Raio-X).
                         </CardDescription>
                       </div>
                       <Button
@@ -3891,10 +4042,10 @@ export default function WhatsappAutomation() {
                         size="sm"
                         onClick={() => handleSaveTrainingBlocks(trainingBlocks)}
                         disabled={savingTrainingBlocks}
-                        className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold gap-1.5 shrink-0"
+                        className="bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40 text-xs font-bold gap-1.5 shrink-0"
                       >
                         {savingTrainingBlocks ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
-                        Salvar 3 Blocos de Treinamento
+                        Salvar 3 Blocos
                       </Button>
                     </div>
                   </CardHeader>
@@ -3903,11 +4054,11 @@ export default function WhatsappAutomation() {
                     <div className="space-y-3">
                       <div className="flex items-center justify-between">
                         <div>
-                          <h4 className="text-xs font-black uppercase tracking-wider text-indigo-900 dark:text-indigo-200">
-                            🏢 Bloco A — Fichas Técnicas dos Flats e Condomínio Soho Residence
+                          <h4 className="text-xs font-black uppercase tracking-wider text-[#091E26] dark:text-[#E5C98B]">
+                            Bloco A — Fichas Técnicas do Condomínio Soho Residence
                           </h4>
                           <p className="text-[11px] text-muted-foreground">
-                            Wi-Fi, voltagem, cartão NFC, regras da piscina/academia e itens disponíveis nos apartamentos.
+                            Wi-Fi, voltagem 127V, cartão NFC, cobertura com jacuzzi aquecida (sem piscina), academia, saunas e regras gerais.
                           </p>
                         </div>
                         <Button
@@ -3939,7 +4090,7 @@ export default function WhatsappAutomation() {
                                   next[idx] = { ...next[idx], titulo: e.target.value }
                                   setTrainingBlocks(prev => ({ ...prev, blocoA_fichasTecnicas: next }))
                                 }}
-                                placeholder="Título (ex: Wi-Fi, Piscina, Voltagem)"
+                                placeholder="Título (ex: Wi-Fi, Cobertura/Jacuzzi, Voltagem)"
                                 className="h-7 text-xs font-bold"
                               />
                               <Button
@@ -4182,15 +4333,21 @@ export default function WhatsappAutomation() {
                 <div className="pt-2">
                   <BotDemandsBacklog onNavigateToAiAgent={() => {
                     setActiveTab("ai_hub")
-                    setAiSubTab("behavior")
+                    setAiSubTab("modules")
                   }} />
                 </div>
               </div>
             )}
 
-            {/* SUB-ABA 3: MATRIZ DE AÇÕES & PERMISSÕES NO SISTEMA (PMS) */}
+            {/* SUB-ABA 4: MATRIZ DE PERMISSÕES PMS (APENAS SOFIA GERAL) */}
             {aiSubTab === "permissions" && (
-              <div className="space-y-6 animate-in fade-in-50 duration-200">
+              <div className="space-y-4 animate-in fade-in-50 duration-200">
+                <div className="p-3.5 rounded-xl border border-[#C5A059]/40 bg-[#F8FAFC] dark:bg-[#091E26]/65 text-xs text-foreground flex items-start gap-2.5">
+                  <ShieldCheck className="w-4 h-4 text-[#C5A059] shrink-0 mt-0.5" />
+                  <span>
+                    Estas permissões governam exclusivamente a <strong>Sofia Geral (Canal #2)</strong>. O <strong>Assistente de Reservas Isolado</strong> e os <strong>Micro-Módulos</strong> (E-mail, Telefone, Veículo, OTA) possuem governança própria na aba <em>Módulos & Ativação</em>.
+                  </span>
+                </div>
                 <Card className={`border-2 transition-all shadow-md rounded-2xl overflow-hidden ${
               botActionsSettings.apiActionsEnabled
                 ? "border-emerald-500/40 bg-gradient-to-br from-emerald-500/5 via-background to-background dark:border-emerald-500/30"
@@ -4367,7 +4524,7 @@ export default function WhatsappAutomation() {
                   })}
                 </div>
 
-                {/* Parâmetros Avançados (Hold & Mensagem de Transbordo) */}
+                {/* Mensagem Padrão de Transbordo (Hold fixo legado de 30min removido — agora controlado pela Régua Dinâmica em Módulos & Ativação) */}
                 <div className="pt-2 border-t">
                   <button
                     type="button"
@@ -4375,62 +4532,25 @@ export default function WhatsappAutomation() {
                     className="text-xs font-bold text-muted-foreground hover:text-foreground flex items-center gap-1.5 py-1"
                   >
                     <Sliders className="w-3.5 h-3.5" />
-                    {showAdvancedActions ? "Ocultar Parâmetros Avançados de Retenção & Transbordo" : "Configurar Tempo de Hold e Mensagem de Transbordo..."}
+                    {showAdvancedActions ? "Ocultar Mensagem de Transbordo" : "Configurar Mensagem Padrão de Transbordo (Ação Pausada)..."}
                   </button>
 
                   {showAdvancedActions && (
-                    <div className="mt-3 p-4 rounded-xl bg-muted/40 border space-y-4">
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                        <div className="space-y-1.5">
-                          <Label htmlFor="pre-reservation-hold" className="text-xs font-semibold">
-                            Tempo de Hold da Pré-Reserva (minutos)
-                          </Label>
-                          <Input
-                            id="pre-reservation-hold"
-                            type="number"
-                            min="5"
-                            max="120"
-                            value={rawAutomationNumInputs.holdMinutes ?? (botActionsSettings.preReservationHoldMinutes || 30)}
-                            onChange={(e) => {
-                              const raw = e.target.value
-                              setRawAutomationNumInputs(prev => ({ ...prev, holdMinutes: raw }))
-                              if (raw.trim() === "") return
-                              const parsed = Number(raw)
-                              if (!Number.isNaN(parsed)) {
-                                setBotActionsSettings(prev => ({ ...prev, preReservationHoldMinutes: Math.min(120, Math.max(1, Math.round(parsed))) }))
-                              }
-                            }}
-                            onBlur={() => {
-                              const raw = rawAutomationNumInputs.holdMinutes
-                              if (raw !== undefined) {
-                                const parsed = raw.trim() === "" ? 30 : Number(raw)
-                                const clamped = Number.isNaN(parsed) ? 30 : Math.min(120, Math.max(5, Math.round(parsed)))
-                                setBotActionsSettings(prev => ({ ...prev, preReservationHoldMinutes: clamped }))
-                                setRawAutomationNumInputs(prev => { const n = { ...prev }; delete n.holdMinutes; return n })
-                              }
-                            }}
-                            className="h-9 text-xs"
-                          />
-                          <p className="text-[10px] text-muted-foreground">
-                            Tempo de bloqueio provisório no PMS até expiração se o PIX não for liquidado.
-                          </p>
-                        </div>
-
-                        <div className="space-y-1.5">
-                          <Label htmlFor="handover-message-input" className="text-xs font-semibold">
-                            Mensagem Padrão de Transbordo (Ação Pausada)
-                          </Label>
-                          <Input
-                            id="handover-message-input"
-                            value={botActionsSettings.handoverMessage || ""}
-                            onChange={(e) => setBotActionsSettings(prev => ({ ...prev, handoverMessage: e.target.value }))}
-                            placeholder="Ex: Esta ação do sistema está pausada ou requer atendimento humano."
-                            className="h-9 text-xs"
-                          />
-                          <p className="text-[10px] text-muted-foreground">
-                            Resposta cordial orientada pela Sofia caso o hóspede solicite uma ação desativada.
-                          </p>
-                        </div>
+                    <div className="mt-3 p-4 rounded-xl bg-muted/40 border space-y-3">
+                      <div className="space-y-1.5">
+                        <Label htmlFor="handover-message-input" className="text-xs font-semibold">
+                          Mensagem Padrão de Transbordo (Ação Pausada)
+                        </Label>
+                        <Input
+                          id="handover-message-input"
+                          value={botActionsSettings.handoverMessage || ""}
+                          onChange={(e) => setBotActionsSettings(prev => ({ ...prev, handoverMessage: e.target.value }))}
+                          placeholder="Ex: Esta ação do sistema está pausada ou requer atendimento humano."
+                          className="h-9 text-xs"
+                        />
+                        <p className="text-[10px] text-muted-foreground">
+                          Observação: o prazo de validade das pré-reservas é controlado exclusivamente pela <strong>Régua Dinâmica</strong> no card do Assistente de Reservas (Módulos & Ativação).
+                        </p>
                       </div>
 
                       <div className="flex justify-end pt-1">
@@ -4439,876 +4559,15 @@ export default function WhatsappAutomation() {
                           size="sm"
                           onClick={handleSaveBotActionsParams}
                           disabled={savingBotActions}
-                          className="bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold gap-1.5"
+                          className="bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40 text-xs font-bold gap-1.5"
                         >
                           {savingBotActions ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
-                          Salvar Parâmetros Avançados
+                          Salvar Mensagem de Transbordo
                         </Button>
                       </div>
                     </div>
                   )}
                 </div>
-              </CardContent>
-            </Card>
-          </div>
-        )}
-
-        {/* SUB-ABA 2: COMPORTAMENTO, MODELO LLM & DIRETRIZES WHATSAPP BUSINESS AI */}
-        {aiSubTab === "behavior" && (
-          <div className="space-y-6 animate-in fade-in-50 duration-200">
-            <div className="space-y-6">
-              {/* CARD DEDICADO: MÓDULO ISOLADO — ASSISTENTE DE RESERVAS (IDENTIDADE VISUAL CORPFLATS) */}
-              <Card className="border border-[#C5A059]/45 shadow-md rounded-2xl overflow-hidden bg-card">
-                <CardHeader className="bg-gradient-to-br from-[#091E26] via-[#0F3D4C] to-[#091E26] text-white border-b border-[#C5A059]/35 pb-4">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <div className="flex items-start gap-3">
-                      <div className="shrink-0 mt-0.5">
-                        <CorpFlatsIcon className="w-9 h-9" />
-                      </div>
-                      <div className="space-y-1">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className="text-[10px] font-bold uppercase tracking-[0.18em] text-[#E5C98B] bg-[#C5A059]/15 border border-[#C5A059]/35 px-2 py-0.5 rounded-full">
-                            Módulo Isolado • 24h
-                          </span>
-                          <Badge
-                            variant="outline"
-                            className={
-                              reservationAssistantCfg.enabled
-                                ? "bg-emerald-500/20 text-emerald-200 border-emerald-400/40 text-[10px]"
-                                : "bg-white/10 text-slate-200 border-white/20 text-[10px]"
-                            }
-                          >
-                            {reservationAssistantCfg.enabled
-                              ? reservationAssistantCfg.testMode
-                                ? "Ativo • Modo Teste"
-                                : "Ativo • Produção"
-                              : "Desativado"}
-                          </Badge>
-                        </div>
-                        <CardTitle className="text-base font-extrabold tracking-tight text-white">
-                          Assistente de Reservas (Sofia Reservas)
-                        </CardTitle>
-                        <CardDescription className="text-xs text-slate-200/85 leading-relaxed">
-                          Opera 100% independente da Sofia geral — atende solicitações de reserva, coleta os 4 itens obrigatórios, consulta o Raio-X dos flats sob demanda (travando o quarto em pedidos específicos), aplica Tarifa Fixa do CRM e cria pré-reservas com validade dinâmica.
-                        </CardDescription>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-2.5 bg-[#091E26]/80 px-3.5 py-2 rounded-xl border border-[#C5A059]/45 shrink-0 self-start sm:self-center">
-                      <Label
-                        htmlFor="res-assistant-toggle"
-                        className="text-xs font-extrabold text-[#E5C98B] cursor-pointer whitespace-nowrap"
-                      >
-                        {reservationAssistantCfg.enabled ? "LIGADO" : "DESLIGADO"}
-                      </Label>
-                      <Switch
-                        id="res-assistant-toggle"
-                        checked={Boolean(reservationAssistantCfg.enabled)}
-                        onCheckedChange={checked =>
-                          setReservationAssistantCfg((prev: any) => ({ ...prev, enabled: checked }))
-                        }
-                      />
-                    </div>
-                  </div>
-                </CardHeader>
-
-                <CardContent className="p-4 sm:p-5 space-y-4">
-                  {/* Controles Independentes: Modo Teste, Whitelist, 24h e Alerta Gestor */}
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    <div className="p-3.5 rounded-xl border border-[#C5A059]/30 bg-[#0F3D4C]/[0.03] dark:bg-[#091E26]/60 space-y-2.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <div>
-                          <Label htmlFor="res-assistant-testmode" className="text-xs font-bold text-[#091E26] dark:text-[#E5C98B] cursor-pointer">
-                            Modo Teste Próprio (Whitelist Independente)
-                          </Label>
-                          <p className="text-[11px] text-muted-foreground">
-                            Quando ligado, o Assistente de Reservas responde apenas aos números abaixo, sem depender da Sofia geral.
-                          </p>
-                        </div>
-                        <Switch
-                          id="res-assistant-testmode"
-                          checked={Boolean(reservationAssistantCfg.testMode)}
-                          onCheckedChange={checked =>
-                            setReservationAssistantCfg((prev: any) => ({ ...prev, testMode: checked }))
-                          }
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <Label className="text-[11px] font-semibold text-muted-foreground">
-                          Telefones Autorizados no Modo Teste (separados por vírgula)
-                        </Label>
-                        <Input
-                          value={resAssistantWhitelistInput}
-                          onChange={e => setResAssistantWhitelistInput(e.target.value)}
-                          placeholder="Ex: 22998505276"
-                          className="h-9 text-xs font-mono rounded-xl"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="p-3.5 rounded-xl border border-border bg-muted/20 space-y-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <div>
-                          <Label htmlFor="res-assistant-24h" className="text-xs font-bold text-foreground cursor-pointer">
-                            Operação 24h (Prioridade sobre Triagem Noturna)
-                          </Label>
-                          <p className="text-[11px] text-muted-foreground">
-                            Responde pedidos de reserva mesmo de madrugada, antes da triagem determinística offline.
-                          </p>
-                        </div>
-                        <Switch
-                          id="res-assistant-24h"
-                          checked={reservationAssistantCfg.operate24h !== false}
-                          onCheckedChange={checked =>
-                            setReservationAssistantCfg((prev: any) => ({ ...prev, operate24h: checked }))
-                          }
-                        />
-                      </div>
-                      <div className="flex items-center justify-between gap-2 pt-2 border-t border-border/60">
-                        <div>
-                          <Label htmlFor="res-assistant-admin-alert" className="text-xs font-bold text-foreground cursor-pointer">
-                            Alertar WhatsApp do Gestor ao gerar Pré-Reserva
-                          </Label>
-                          <p className="text-[11px] text-muted-foreground">
-                            Opcional (a notificação no painel administrativo fica sempre ativa).
-                          </p>
-                        </div>
-                        <Switch
-                          id="res-assistant-admin-alert"
-                          checked={Boolean(reservationAssistantCfg.notifyAdminOnPreReservation)}
-                          onCheckedChange={checked =>
-                            setReservationAssistantCfg((prev: any) => ({ ...prev, notifyAdminOnPreReservation: checked }))
-                          }
-                        />
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Régua Dinâmica de Validade da Pré-Reserva (Editável) */}
-                  <div className="rounded-xl border border-[#C5A059]/35 bg-[#F8FAFC] dark:bg-[#091E26]/50 p-3.5 space-y-3">
-                    <div className="flex items-center justify-between gap-2 flex-wrap">
-                      <div className="flex items-center gap-2">
-                        <Clock className="w-4 h-4 text-[#C5A059]" />
-                        <div>
-                          <span className="text-xs font-extrabold text-[#091E26] dark:text-[#E5C98B] block">
-                            Régua Dinâmica de Validade da Pré-Reserva (Ocupação + Antecedência)
-                          </span>
-                          <span className="text-[11px] text-muted-foreground block">
-                            1–{reservationAssistantCfg.holdPolicy?.scarcityMaxFlats ?? 2} flats: <strong>{reservationAssistantCfg.holdPolicy?.scarcityMinutes ?? 30} min</strong> • 3–{reservationAssistantCfg.holdPolicy?.mediumMaxFlats ?? 4} flats: <strong>{reservationAssistantCfg.holdPolicy?.mediumSameDayMinutes ?? 60}m/{reservationAssistantCfg.holdPolicy?.mediumFutureMinutes ?? 120}m</strong> • 5+ hoje: <strong>{reservationAssistantCfg.holdPolicy?.highSameDayMinutes ?? 120}m</strong> • 1–{reservationAssistantCfg.holdPolicy?.shortAdvanceMaxDays ?? 6}d: <strong>23:59</strong> • 7–{reservationAssistantCfg.holdPolicy?.midAdvanceMaxDays ?? 20}d: <strong>{reservationAssistantCfg.holdPolicy?.midAdvanceHours ?? 48}h</strong> • 21+d: <strong>{reservationAssistantCfg.holdPolicy?.longAdvanceHours ?? 72}h</strong>
-                          </span>
-                        </div>
-                      </div>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        onClick={() => setShowResAssistantHoldEditor(v => !v)}
-                        className="h-8 text-[11px] rounded-xl border-[#C5A059]/45 text-[#0F3D4C] dark:text-[#E5C98B] gap-1"
-                      >
-                        {showResAssistantHoldEditor ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-                        {showResAssistantHoldEditor ? "Ocultar Faixas" : "Editar Faixas"}
-                      </Button>
-                    </div>
-
-                    {showResAssistantHoldEditor && (
-                      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5 pt-2.5 border-t border-[#C5A059]/25">
-                        {[
-                          { key: "scarcityMaxFlats", label: "Escassez (até N flats)" },
-                          { key: "scarcityMinutes", label: "Prazo Escassez (min)" },
-                          { key: "mediumMaxFlats", label: "Disp. Média (até N flats)" },
-                          { key: "mediumSameDayMinutes", label: "Média Hoje (min)" },
-                          { key: "mediumFutureMinutes", label: "Média Futuro (min)" },
-                          { key: "highSameDayMinutes", label: "5+ Flats Hoje (min)" },
-                          { key: "shortAdvanceMaxDays", label: "Curto Prazo 23:59 (até N dias)" },
-                          { key: "shortAdvanceMinHours", label: "Piso 23:59 (mín. horas)" },
-                          { key: "midAdvanceMaxDays", label: "Médio Prazo (até N dias)" },
-                          { key: "midAdvanceHours", label: "Prazo Médio (horas)" },
-                          { key: "longAdvanceHours", label: "Longo Prazo 21+d (horas)" }
-                        ].map(item => (
-                          <div key={item.key} className="space-y-1">
-                            <Label className="text-[10px] font-semibold text-muted-foreground">{item.label}</Label>
-                            <Input
-                              type="number"
-                              min={1}
-                              value={reservationAssistantCfg.holdPolicy?.[item.key] ?? ""}
-                              onChange={e =>
-                                setReservationAssistantCfg((prev: any) => ({
-                                  ...prev,
-                                  holdPolicy: {
-                                    ...(prev.holdPolicy || {}),
-                                    [item.key]: Number(e.target.value)
-                                  }
-                                }))
-                              }
-                              className="h-8 text-xs font-mono rounded-xl bg-background"
-                            />
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Resumo das Regras Ativas + Botão Salvar */}
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
-                    <div className="flex flex-wrap gap-1.5 text-[10px]">
-                      <span className="px-2 py-1 rounded-lg bg-[#0F3D4C]/10 text-[#0F3D4C] dark:bg-[#C5A059]/15 dark:text-[#E5C98B] font-semibold">
-                        ✓ 4 Perguntas Obrigatórias
-                      </span>
-                      <span className="px-2 py-1 rounded-lg bg-[#0F3D4C]/10 text-[#0F3D4C] dark:bg-[#C5A059]/15 dark:text-[#E5C98B] font-semibold">
-                        ✓ Raio-X Sob Demanda + Trava de Flat
-                      </span>
-                      <span className="px-2 py-1 rounded-lg bg-[#0F3D4C]/10 text-[#0F3D4C] dark:bg-[#C5A059]/15 dark:text-[#E5C98B] font-semibold">
-                        ✓ Tarifa Fixa CRM (PF/PJ)
-                      </span>
-                      <span className="px-2 py-1 rounded-lg bg-[#0F3D4C]/10 text-[#0F3D4C] dark:bg-[#C5A059]/15 dark:text-[#E5C98B] font-semibold">
-                        ✓ Proteção Faturado / Balcão
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        onClick={() => {
-                          setSimMode("reservation_assistant")
-                          setSimMessage("Quero reservar de 20 a 22 para 2 pessoas, algum flat tem micro-ondas?")
-                          setAiSubTab("simulator")
-                        }}
-                        className="h-9 text-xs font-bold rounded-xl border-[#C5A059]/50 text-[#0F3D4C] dark:text-[#E5C98B]"
-                      >
-                        <Play className="w-3.5 h-3.5 mr-1.5" />
-                        Testar no Simulador
-                      </Button>
-                      <Button
-                        type="button"
-                        onClick={handleSaveReservationAssistant}
-                        disabled={savingResAssistant}
-                        className="h-9 px-4 text-xs font-bold rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40 gap-1.5"
-                      >
-                        {savingResAssistant ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
-                        Salvar Assistente de Reservas
-                      </Button>
-                    </div>
-                  </div>
-                </CardContent>
-              </Card>
-
-              <Card className="border shadow-xs">
-                <CardHeader className="pb-3">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div>
-                        <CardTitle className="text-base font-bold flex items-center gap-2">
-                          <Bot className="w-4 h-4 text-blue-600" />
-                          Modo de Atuação, Motor LLM & Controle de Canal da IA
-                        </CardTitle>
-                        <CardDescription className="text-xs">
-                          Configure os 2 interruptores independentes da Sofia (Canal #2) e escolha o modelo Gemini de raciocínio.
-                        </CardDescription>
-                      </div>
-                      <div className="flex items-center gap-2 bg-blue-50/80 dark:bg-blue-950/40 px-3 py-1.5 rounded-xl border border-blue-200 dark:border-blue-800">
-                        <Label htmlFor="ai-master-toggle" className="text-xs font-black text-blue-900 dark:text-blue-200 cursor-pointer">
-                          Botão 1 • Motor IA Sofia: {aiConfig.enabled ? "ATIVADO" : "PAUSADO"}
-                        </Label>
-                        <Switch
-                          id="ai-master-toggle"
-                          checked={aiConfig.enabled}
-                          onCheckedChange={checked => setAiConfig((prev: any) => ({ ...prev, enabled: checked }))}
-                        />
-                      </div>
-                    </div>
-
-                    {/* Banner Explicativo da Independência dos 2 Botões da IA */}
-                    <div className="mt-3 p-3 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 text-[11px] text-indigo-950 dark:text-indigo-200 leading-relaxed">
-                      💡 <strong>Como funcionam os 2 botões da IA Sofia (Canal #2 Independente):</strong>
-                      <ul className="list-disc pl-4 mt-1 space-y-0.5">
-                        <li><strong>Botão 1 (Motor IA Sofia):</strong> Liga ou pausa exclusivamente as respostas conversacionais da Sofia.</li>
-                        <li><strong>Botão 2 (Modo de Teste da IA):</strong> Controla se a Sofia responde apenas à Whitelist da IA (<code>{aiTestAllowedPhones || "22998505276"}</code>) ou a todos os hóspedes em Produção — <strong>100% independente</strong> do Modo Teste da <em>📅 Régua de Envios de Hóspedes</em> e das <em>🧹 Camareiras</em>.</li>
-                      </ul>
-                    </div>
-                  </CardHeader>
-                  <CardContent className="space-y-4 pt-2">
-                    {/* Seletor de Modelo de IA (Apenas Modelos Reais Gemini 2.5 Pro e 2.5 Flash + Trava Anti-Lite) */}
-                    <div className="p-3.5 rounded-xl border border-purple-200 dark:border-purple-900/60 bg-purple-50/30 dark:bg-purple-950/20 space-y-2">
-                      <div className="flex items-center justify-between flex-wrap gap-2">
-                        <Label className="text-xs font-black text-purple-950 dark:text-purple-200 flex items-center gap-1.5">
-                          <Sparkles className="w-4 h-4 text-purple-600" />
-                          Motor de Inteligência Artificial (Modelo Principal Gemini)
-                        </Label>
-                        <Badge variant="outline" className="text-[10px] font-bold border-emerald-500 text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40">
-                          ⚡ Roteamento Econômico + Cache Implícito
-                        </Badge>
-                      </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                        {[
-                          {
-                            id: "gemini-3.8-flash",
-                            title: "Gemini 3.8 Flash",
-                            badge: "Recomendado • Econômico + Cache",
-                            desc: "Rápido, econômico e com Cache Implícito para todas as 18 ferramentas do PMS CorpFlats. Tarefas leves usam 3.5 Flash-Lite."
-                          },
-                          {
-                            id: "gemini-4-argon",
-                            title: "Gemini 4 Argon",
-                            badge: "Opcional • Raciocínio Pesado (Pago)",
-                            desc: "Flagship Gemini 4 (maior custo por token, sem free tier). Use apenas se quiser raciocínio máximo na Sofia."
-                          }
-                        ].map(m => {
-                          const currentModel = aiConfig.preferredModel === "gemini-4-argon" ? "gemini-4-argon" : "gemini-3.8-flash"
-                          const selected = currentModel === m.id
-                          return (
-                            <div
-                              key={m.id}
-                              onClick={() => setAiConfig((prev: any) => ({ ...prev, preferredModel: m.id }))}
-                              className={`p-3 rounded-xl border cursor-pointer transition-all ${
-                                selected
-                                  ? "border-purple-600 bg-purple-100/70 dark:bg-purple-950/60 ring-1 ring-purple-600 shadow-xs"
-                                  : "border-slate-200 dark:border-slate-800 bg-background hover:bg-slate-50"
-                              }`}
-                            >
-                              <div className="flex items-center justify-between gap-1 mb-1">
-                                <span className="text-xs font-black text-foreground">{m.title}</span>
-                                <Badge variant="outline" className="text-[9px] px-1.5 py-0 border-purple-400 text-purple-700 dark:text-purple-300">
-                                  {m.badge}
-                                </Badge>
-                              </div>
-                              <p className="text-[10px] text-muted-foreground leading-snug">{m.desc}</p>
-                            </div>
-                          )
-                        })}
-                      </div>
-                    </div>
-
-                    {/* Modo de Operação */}
-                    <div className="space-y-2">
-                      <Label className="text-xs font-bold text-slate-700 dark:text-slate-300">Modo de Operação</Label>
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                        <div
-                          onClick={() => setAiConfig((prev: any) => ({ ...prev, mode: "autonomous" }))}
-                          className={`p-3 rounded-xl border cursor-pointer transition-all ${
-                            aiConfig.mode === "autonomous"
-                              ? "border-blue-500 bg-blue-50/60 dark:bg-blue-950/40 ring-1 ring-blue-500 shadow-xs"
-                              : "border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/40"
-                          }`}
-                        >
-                          <div className="flex items-center justify-between mb-1">
-                            <span className="text-xs font-bold text-slate-900 dark:text-slate-100">Autônomo</span>
-                            <Badge variant="outline" className="text-[9px] px-1 py-0 border-blue-400 text-blue-700 dark:text-blue-300">Recomendado</Badge>
-                          </div>
-                          <p className="text-[11px] text-muted-foreground leading-snug">
-                            Responde sozinho e pausa se o atendente intervir ou o hóspede pedir.
-                          </p>
-                        </div>
-
-                        <div
-                          onClick={() => setAiConfig((prev: any) => ({ ...prev, mode: "copilot" }))}
-                          className={`p-3 rounded-xl border cursor-pointer transition-all ${
-                            aiConfig.mode === "copilot"
-                              ? "border-purple-500 bg-purple-50/60 dark:bg-purple-950/40 ring-1 ring-purple-500 shadow-xs"
-                              : "border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/40"
-                          }`}
-                        >
-                          <div className="flex items-center justify-between mb-1">
-                            <span className="text-xs font-bold text-slate-900 dark:text-slate-100">Copiloto</span>
-                          </div>
-                          <p className="text-[11px] text-muted-foreground leading-snug">
-                            Nunca envia mensagens sozinho. Gera sugestões com 1 clique no chat para aprovação.
-                          </p>
-                        </div>
-
-                        <div
-                          onClick={() => setAiConfig((prev: any) => ({ ...prev, mode: "off_hours" }))}
-                          className={`p-3 rounded-xl border cursor-pointer transition-all ${
-                            aiConfig.mode === "off_hours"
-                              ? "border-amber-500 bg-amber-50/60 dark:bg-amber-950/40 ring-1 ring-amber-500 shadow-xs"
-                              : "border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/40"
-                          }`}
-                        >
-                          <div className="flex items-center justify-between mb-1">
-                            <span className="text-xs font-bold text-slate-900 dark:text-slate-100">Fora do Expediente</span>
-                          </div>
-                          <p className="text-[11px] text-muted-foreground leading-snug">
-                            Autônomo à noite e finais de semana; atua como copiloto durante o dia.
-                          </p>
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Delay & Botão 2: Modo de Teste Independente da IA */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
-                      <div className="space-y-1.5">
-                        <Label htmlFor="response-delay" className="text-xs font-semibold">
-                          Delay de Resposta Humanizado (segundos)
-                        </Label>
-                        <Input
-                          id="response-delay"
-                          type="number"
-                          min="1"
-                          max="15"
-                          value={rawAutomationNumInputs.responseDelay ?? (aiConfig.responseDelaySeconds || 3)}
-                          onChange={e => {
-                            const raw = e.target.value
-                            setRawAutomationNumInputs(prev => ({ ...prev, responseDelay: raw }))
-                            if (raw.trim() === "") return
-                            const parsed = Number(raw)
-                            if (!Number.isNaN(parsed)) {
-                              setAiConfig((prev: any) => ({ ...prev, responseDelaySeconds: Math.min(15, Math.max(1, Math.round(parsed))) }))
-                            }
-                          }}
-                          onBlur={() => {
-                            const raw = rawAutomationNumInputs.responseDelay
-                            if (raw !== undefined) {
-                              const parsed = raw.trim() === "" ? 3 : Number(raw)
-                              const clamped = Number.isNaN(parsed) ? 3 : Math.min(15, Math.max(1, Math.round(parsed)))
-                              setAiConfig((prev: any) => ({ ...prev, responseDelaySeconds: clamped }))
-                              setRawAutomationNumInputs(prev => { const n = { ...prev }; delete n.responseDelay; return n })
-                            }
-                          }}
-                          className="h-9 text-xs"
-                        />
-                        <p className="text-[10px] text-muted-foreground">Simula digitação natural para evitar respostas mecânicas.</p>
-                      </div>
-
-                      <div className="space-y-1.5 p-3 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/40 dark:bg-amber-950/20">
-                        <div className="flex items-center justify-between">
-                          <Label htmlFor="test-mode-toggle" className="text-xs font-black text-amber-950 dark:text-amber-200">
-                            Botão 2 • Modo de Teste da IA (Whitelist Canal #2)
-                          </Label>
-                          <Switch
-                            id="test-mode-toggle"
-                            checked={aiTestModeOnly}
-                            onCheckedChange={setAiTestModeOnly}
-                          />
-                        </div>
-                        <Input
-                          placeholder="Ex: 22998505276"
-                          value={aiTestAllowedPhones}
-                          onChange={e => setAiTestAllowedPhones(e.target.value)}
-                          className="h-8 text-xs font-mono bg-white dark:bg-slate-900"
-                          disabled={!aiTestModeOnly}
-                        />
-                        <p className="text-[10px] text-amber-900/80 dark:text-amber-300/80">
-                          {aiTestModeOnly
-                            ? "🧪 Ativo: Sofia responde apenas aos números acima (não afeta Camareiras nem Régua)."
-                            : "🟢 Desligado: Sofia em Modo Produção respondendo a todos os hóspedes."}
-                        </p>
-                      </div>
-                    </div>
-
-                    {/* Identidade do Agente */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
-                      <div className="space-y-1.5">
-                        <Label className="text-xs font-semibold">Nome do Agente</Label>
-                        <Input
-                          value={aiConfig.agentName || ""}
-                          onChange={e => setAiConfig((prev: any) => ({ ...prev, agentName: e.target.value }))}
-                          placeholder="Ex: Sofia"
-                          className="h-9 text-xs"
-                        />
-                      </div>
-                      <div className="space-y-1.5">
-                        <Label className="text-xs font-semibold">Cargo / Papel</Label>
-                        <Input
-                          value={aiConfig.agentRole || ""}
-                          onChange={e => setAiConfig((prev: any) => ({ ...prev, agentRole: e.target.value }))}
-                          placeholder="Ex: Concierge Virtual CorpFlats"
-                          className="h-9 text-xs"
-                        />
-                      </div>
-                    </div>
-
-                    {/* Prompt do Sistema */}
-                    <div className="space-y-1.5 pt-2">
-                      <div className="flex items-center justify-between">
-                        <Label className="text-xs font-semibold flex items-center gap-1.5">
-                          <Sparkles className="w-3.5 h-3.5 text-blue-600" />
-                          Instruções do Sistema (Prompt Base da Sofia)
-                        </Label>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => setAiConfig((prev: any) => ({ ...prev, systemPrompt: "Você é a Sofia, concierge virtual inteligente e acolhedora dos flats de alto padrão da CorpFlats em Campos dos Goytacazes/RJ.\nSeu objetivo é encantar os hóspedes, responder dúvidas com precisão e fornecer assistência ágil e atenciosa.\n\nDIRETRIZES DE ATENDIMENTO:\n1. Responda em português brasileiro de forma acolhedora, prestativa e concisa.\n2. Use emojis amigáveis com moderação (🏨, ✨, 🔑, ☕, 🚗, 🕒, 📍).\n3. Seja sempre fidedigna às informações oficiais. NUNCA invente números de apartamentos ou códigos.\n4. Se o hóspede pedir humano, transfira amigavelmente para a recepção." }))}
-                          className="h-6 text-[10px] text-muted-foreground hover:text-foreground gap-1"
-                        >
-                          <RotateCcw className="w-2.5 h-2.5" />
-                          Restaurar Padrão
-                        </Button>
-                      </div>
-                      <Textarea
-                        rows={6}
-                        value={aiConfig.systemPrompt || ""}
-                        onChange={e => setAiConfig((prev: any) => ({ ...prev, systemPrompt: e.target.value }))}
-                        className="text-xs font-mono leading-relaxed"
-                        placeholder="Instruções para o modelo sobre tom, regras e como agir..."
-                      />
-                    </div>
-
-                    {/* Botão de Salvar Configurações do Agente */}
-                    <div className="pt-2">
-                      <Button
-                        type="button"
-                        onClick={handleSaveAiConfig}
-                        disabled={savingAiConfig}
-                        className="w-full h-10 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs gap-2"
-                      >
-                        {savingAiConfig ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
-                        Salvar Configurações do Agente & Modelo
-                      </Button>
-                    </div>
-                  </CardContent>
-                </Card>
-
-                {/* Card: Central de Diretrizes Estilo WhatsApp Business AI (4 Categorias + CRUD Completo) */}
-                <Card className="border border-purple-200/80 dark:border-purple-900/60 bg-gradient-to-br from-purple-50/40 via-white to-indigo-50/30 dark:from-slate-900 dark:to-purple-950/20 shadow-xs">
-                  <CardHeader className="pb-3">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div className="space-y-1">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <CardTitle className="text-base font-black flex items-center gap-2 text-purple-950 dark:text-purple-200">
-                            <Sparkles className="w-4 h-4 text-purple-600" />
-                            Central de Diretrizes da IA (Estilo WhatsApp Business AI)
-                          </CardTitle>
-                          <Badge variant="outline" className="bg-purple-100 text-purple-800 dark:bg-purple-950 border-purple-200 text-[10px] font-bold">
-                            {activeGuidelinesCount} Ativas de {developerGuidelines.length}
-                          </Badge>
-                        </div>
-                        <CardDescription className="text-xs text-purple-900/70 dark:text-purple-300/70">
-                          Gerencie o que a Sofia <strong>SEMPRE deve fazer</strong>, <strong>NUNCA deve fazer</strong>, <strong>Tom & Tratamento (ex: Sr. / Sra.)</strong> e <strong>Fatos Operacionais</strong>. Você pode criar, editar, pausar ou excluir qualquer regra a qualquer momento.
-                        </CardDescription>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          onClick={handleQuickAddFormalVocative}
-                          disabled={savingGuideline}
-                          className="h-8 text-xs font-bold border-amber-300 bg-amber-50/80 text-amber-900 hover:bg-amber-100 gap-1.5 cursor-pointer"
-                          title="Adiciona ou ativa a diretriz para chamar hóspedes pelo nome precedido de Sr. ou Sra."
-                        >
-                          🎩 + Regra "Sr. / Sra."
-                        </Button>
-                        <Button
-                          type="button"
-                          size="sm"
-                          onClick={() => handleOpenAddGuidelineModal("always_do")}
-                          className="h-8 text-xs font-bold bg-purple-600 hover:bg-purple-700 text-white gap-1.5 cursor-pointer"
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                          Nova Diretriz
-                        </Button>
-                      </div>
-                    </div>
-
-                    {/* Filtros por Categoria Estilo WhatsApp Business AI */}
-                    <div className="flex flex-wrap items-center gap-1.5 pt-3">
-                      {[
-                        { id: "all", label: `Todas (${developerGuidelines.length})` },
-                        { id: "always_do", label: "✅ O que SEMPRE fazer" },
-                        { id: "never_do", label: "🚫 O que NUNCA fazer" },
-                        { id: "persona_treatment", label: "🎩 Tom & Tratamento (Sr./Sra.)" },
-                        { id: "factual", label: "📌 Fatos & Regras" }
-                      ].map(cat => (
-                        <button
-                          key={cat.id}
-                          type="button"
-                          onClick={() => setGuidelineFilterCategory(cat.id)}
-                          className={`px-2.5 py-1 rounded-xl text-[11px] font-bold border transition-all cursor-pointer ${
-                            guidelineFilterCategory === cat.id
-                              ? "bg-purple-600 text-white border-purple-600 shadow-2xs"
-                              : "bg-white/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-purple-300"
-                          }`}
-                        >
-                          {cat.label}
-                        </button>
-                      ))}
-                    </div>
-                  </CardHeader>
-                  <CardContent className="space-y-3 pt-1">
-                    {loadingGuidelines ? (
-                      <div className="p-4 text-center text-xs text-muted-foreground flex items-center justify-center gap-2">
-                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                        Carregando diretrizes da IA...
-                      </div>
-                    ) : developerGuidelines.length === 0 ? (
-                      <div className="p-4 text-center rounded-xl border border-dashed border-purple-200 dark:border-purple-800 text-xs text-muted-foreground space-y-1">
-                        <p className="font-semibold text-purple-800 dark:text-purple-300">Nenhuma diretriz cadastrada</p>
-                        <p className="text-[11px]">
-                          Clique em <strong>+ Nova Diretriz</strong> ou em <strong>🎩 + Regra "Sr. / Sra."</strong> acima para orientar o comportamento da Sofia.
-                        </p>
-                      </div>
-                    ) : (
-                      <div className="space-y-2 max-h-96 overflow-y-auto pr-1">
-                        {filteredDeveloperGuidelines.map((guide: any, idx: number) => {
-                            const guideId = guide.id || String(idx)
-                            const ruleText = guide.rule || guide.text || ""
-                            const isGuideActive = guide.enabled !== false && guide.active !== false
-                            const normCat = guide.category === "tone" ? "persona_treatment" : (guide.category || "factual")
-                            const catBadge =
-                              normCat === "always_do"
-                                ? { label: "✅ Sempre Fazer", cls: "bg-emerald-100 text-emerald-800 border-emerald-200" }
-                                : normCat === "never_do"
-                                ? { label: "🚫 Nunca Fazer", cls: "bg-rose-100 text-rose-800 border-rose-200" }
-                                : normCat === "persona_treatment"
-                                ? { label: "🎩 Tom & Tratamento", cls: "bg-amber-100 text-amber-900 border-amber-200" }
-                                : { label: "📌 Fato / Regra", cls: "bg-blue-100 text-blue-800 border-blue-200" }
-
-                            const sourceLabel =
-                              guide.source === "whatsapp_developer"
-                                ? "📱 WhatsApp Dev"
-                                : (guide.source === "web_chat_operator" || guide.source === "web_chat_rectification")
-                                ? "🖥️ Chat Web"
-                                : "⚙️ Painel Admin"
-
-                            return (
-                              <div
-                                key={guideId}
-                                className={`p-3 rounded-xl border flex items-start justify-between gap-3 shadow-2xs transition-all ${
-                                  isGuideActive
-                                    ? "bg-white/95 dark:bg-slate-800/90 border-slate-200/80 dark:border-slate-700/80 hover:border-purple-400"
-                                    : "bg-slate-100/60 dark:bg-slate-900/40 border-dashed border-slate-300 opacity-65"
-                                }`}
-                              >
-                                <div className="space-y-1 flex-1 min-w-0">
-                                  <div className="flex items-center gap-1.5 flex-wrap">
-                                    <Badge className={`${catBadge.cls} text-[9px] font-bold`}>
-                                      {catBadge.label}
-                                    </Badge>
-                                    <Badge variant="outline" className="text-[9px] text-slate-500">
-                                      {sourceLabel}
-                                    </Badge>
-                                    {!isGuideActive && (
-                                      <Badge variant="secondary" className="text-[9px]">
-                                        Pausada
-                                      </Badge>
-                                    )}
-                                    {guide.createdAt && (
-                                      <span className="text-[10px] text-slate-400">
-                                        {new Date(guide.createdAt).toLocaleDateString("pt-BR", { hour: "2-digit", minute: "2-digit" })}
-                                      </span>
-                                    )}
-                                  </div>
-                                  <p className="text-xs font-semibold text-slate-800 dark:text-slate-200 leading-relaxed">
-                                    {ruleText}
-                                  </p>
-                                  {guide.sample && (
-                                    <p className="text-[11px] text-slate-500 italic">
-                                      Amostra: "{guide.sample}"
-                                    </p>
-                                  )}
-                                </div>
-
-                                <div className="flex items-center gap-1.5 shrink-0">
-                                  <Switch
-                                    checked={isGuideActive}
-                                    onCheckedChange={(val) => handleToggleGuidelineActive(guide, val)}
-                                    className="scale-75 data-[state=checked]:bg-emerald-600"
-                                    title={isGuideActive ? "Pausar Diretriz" : "Ativar Diretriz"}
-                                  />
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="sm"
-                                    onClick={() => handleOpenEditGuidelineModal(guide)}
-                                    className="h-7 w-7 p-0 text-purple-600 hover:bg-purple-50 dark:hover:bg-purple-950 cursor-pointer"
-                                    title="Editar Diretriz"
-                                  >
-                                    <Edit3 className="w-3.5 h-3.5" />
-                                  </Button>
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="sm"
-                                    onClick={() => handleTestGuidelineInSimulator(guide)}
-                                    className="h-7 w-7 p-0 text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-950 cursor-pointer"
-                                    title="Testar no Simulador"
-                                  >
-                                    <Play className="w-3.5 h-3.5" />
-                                  </Button>
-                                  <Button
-                                    type="button"
-                                    variant="ghost"
-                                    size="sm"
-                                    onClick={() => handleDeleteGuideline(guideId)}
-                                    className="h-7 w-7 p-0 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950 cursor-pointer"
-                                    title="Excluir Diretriz"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </Button>
-                                </div>
-                              </div>
-                            )
-                          })}
-                      </div>
-                    )}
-                  </CardContent>
-                </Card>
-              </div>
-            </div>
-          )}
-
-        {/* SUB-ABA 4: SIMULADOR AO VIVO */}
-        {aiSubTab === "simulator" && (
-          <div className="space-y-6 animate-in fade-in-50 duration-200">
-            <Card className="border border-blue-200 dark:border-blue-900/60 shadow-xs max-w-4xl mx-auto">
-              <CardHeader className="bg-gradient-to-tr from-blue-50/80 to-indigo-50/50 dark:from-blue-950/30 dark:to-indigo-950/20 border-b pb-3">
-                <CardTitle className="text-base font-bold flex items-center gap-2 text-blue-900 dark:text-blue-100">
-                  <Sparkles className="w-4 h-4 text-blue-600" />
-                  Simulador do Agente de IA
-                </CardTitle>
-                <CardDescription className="text-xs text-blue-700/80 dark:text-blue-300/80">
-                  Teste perguntas e veja em tempo real como o agente responderá aos hóspedes antes de ativar em produção.
-                </CardDescription>
-              </CardHeader>
-              <CardContent className="p-5 space-y-4">
-                {/* Seletor de Modo do Simulador: Assistente de Reservas Isolado vs Sofia Geral */}
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 rounded-xl bg-[#0F3D4C]/[0.04] dark:bg-[#091E26]/70 border border-[#C5A059]/35">
-                  <div>
-                    <span className="text-xs font-extrabold text-[#091E26] dark:text-[#E5C98B] block">
-                      Modo de Simulação
-                    </span>
-                    <span className="text-[11px] text-muted-foreground block">
-                      Escolha se deseja simular o módulo isolado de Reservas ou a Sofia completa.
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setSimMode("reservation_assistant")}
-                      className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all ${
-                        simMode === "reservation_assistant"
-                          ? "bg-[#091E26] text-[#E5C98B] border-[#C5A059]"
-                          : "bg-background text-foreground border-border hover:border-[#C5A059]/60"
-                      }`}
-                    >
-                      Assistente de Reservas (Isolado)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setSimMode("general")}
-                      className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all ${
-                        simMode === "general"
-                          ? "bg-[#091E26] text-[#E5C98B] border-[#C5A059]"
-                          : "bg-background text-foreground border-border hover:border-[#C5A059]/60"
-                      }`}
-                    >
-                      Sofia Geral
-                    </button>
-                  </div>
-                </div>
-
-                {/* Botões Rápidos de Perguntas Típicas */}
-                <div className="space-y-1.5">
-                  <Label className="text-[11px] font-semibold text-slate-500">Perguntas Rápidas de Teste:</Label>
-                  <div className="flex flex-wrap gap-1.5">
-                    {(simMode === "reservation_assistant"
-                      ? [
-                          "Quanto tá a diária?",
-                          "Tem algum flat com micro-ondas disponível semana que vem?",
-                          "A cama de casal é inteira ou 2 de solteiro unidas?",
-                          "Quero reservar de 20 a 22 para 2 pessoas com café, cama queen",
-                          "Tem vaga no flat 712 com ar split?",
-                          "Vocês têm varanda ou piscina?"
-                        ]
-                      : [
-                          "Qual a senha do wifi?",
-                          "Meu quarto já está pronto?",
-                          "Quero falar com uma pessoa",
-                          "Tem café da manhã?",
-                          "Qual o horário de check-out?",
-                          "Qual o endereço?",
-                          "Tem vaga de garagem?"
-                        ]
-                    ).map((q, idx) => (
-                      <button
-                        key={idx}
-                        type="button"
-                        onClick={() => setSimMessage(q)}
-                        className="text-[11px] px-2 py-1 rounded-lg bg-slate-100 hover:bg-blue-50 hover:text-blue-700 dark:bg-slate-800 dark:hover:bg-blue-950/60 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 transition-colors"
-                      >
-                        {q}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div className="space-y-1.5">
-                    <Label className="text-xs font-semibold">Telefone de Teste (simular contexto de reserva)</Label>
-                    <Input
-                      value={simPhone}
-                      onChange={e => setSimPhone(e.target.value)}
-                      placeholder="Ex: 22998505276 (ou deixe outro número para testar lead)"
-                      className="h-9 text-xs font-mono"
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label className="text-xs font-semibold">Mensagem do Hóspede</Label>
-                    <Input
-                      value={simMessage}
-                      onChange={e => setSimMessage(e.target.value)}
-                      placeholder="Digite o que o hóspede falaria no WhatsApp..."
-                      className="h-9 text-xs"
-                    />
-                  </div>
-                </div>
-
-                <Button
-                  type="button"
-                  onClick={handleSimulateAi}
-                  disabled={simulatingAi || !simMessage.trim()}
-                  className="w-full h-10 rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40 font-bold text-xs gap-2"
-                >
-                  {simulatingAi ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
-                  {simMode === "reservation_assistant" ? "Testar Assistente de Reservas (Isolado)" : "Testar Resposta da Sofia Geral"}
-                </Button>
-
-                {/* Exibição do Resultado da Simulação */}
-                {simResult && (
-                  <div className="space-y-3 pt-3 border-t mt-3">
-                    <div className="flex items-center justify-between text-xs font-bold">
-                      <span className="flex items-center gap-1.5 text-[#0F3D4C] dark:text-[#E5C98B]">
-                        <Bot className="w-3.5 h-3.5" />
-                        {simMode === "reservation_assistant" ? "Resposta do Assistente de Reservas:" : "Resposta Gerada pela Sofia:"}
-                      </span>
-                      <div className="flex items-center gap-1.5">
-                        {simResult.shouldHandover && (
-                          <Badge variant="destructive" className="text-[10px] py-0">
-                            🚨 Transbordo Detectado
-                          </Badge>
-                        )}
-                        <Badge variant="outline" className="text-[10px] py-0 border-[#C5A059]/45">
-                          {simResult.source === "reservation_assistant_gemini"
-                            ? `Reservas • Gemini (${simResult.modelUsed})`
-                            : simResult.source === "gemini"
-                              ? `Gemini (${simResult.modelUsed})`
-                              : simResult.modelUsed || "Heurístico Local"}
-                        </Badge>
-                      </div>
-                    </div>
-
-                    {/* Balão estilo WhatsApp */}
-                    <div className="p-4 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-slate-800 dark:text-slate-100 text-xs leading-relaxed whitespace-pre-wrap shadow-2xs font-sans">
-                      {simResult.replyText}
-                    </div>
-
-                    {/* Detalhes do Contexto Detectado */}
-                    {simResult.guestContext && (
-                      <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border text-[11px] space-y-1.5">
-                        <span className="font-bold text-slate-700 dark:text-slate-300 block">Contexto Identificado pelo Sistema:</span>
-                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-muted-foreground">
-                          <div>Hóspede: <strong className="text-foreground">{simResult.guestContext.guestName || "Lead / Sem Reserva"}</strong></div>
-                          <div>Status: <strong className="text-foreground">{simResult.guestContext.stayStatus}</strong></div>
-                          {simResult.guestContext.flatNumber && (
-                            <div>Flat: <strong className="text-foreground">{simResult.guestContext.flatNumber}</strong></div>
-                          )}
-                          {simResult.guestContext.cleaningStatus && (
-                            <div>Limpeza: <strong className="text-foreground">{simResult.guestContext.cleaningStatus}</strong></div>
-                          )}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
               </CardContent>
             </Card>
           </div>
@@ -7473,19 +6732,7 @@ export default function WhatsappAutomation() {
             </div>
           </TabsContent>
 
-          {/* ════════════════════════════════════════════════════════════════════
-              FALLBACK RETROATIVO: BASE & DEMANDAS ANTIGAS
-          ════════════════════════════════════════════════════════════════════ */}
-          <TabsContent value="faq" className="space-y-6">
-            <FaqKnowledgeBase />
-          </TabsContent>
-
-          <TabsContent value="demands_backlog" className="space-y-6">
-            <BotDemandsBacklog onNavigateToAiAgent={() => {
-              setActiveTab("ai_hub")
-              setAiSubTab("behavior")
-            }} />
-          </TabsContent>
+          {/* Abas órfãs antigas (faq / demands_backlog) removidas — redirecionadas via URL para Sofia IA → Conhecimento & Regras */}
 
           {/* ════════════════════════════════════════════════════════════════════
               ABA 2: MENSAGENS RÁPIDAS (MANUAIS - ATALHOS NO CARD DO PMS)
@@ -7815,9 +7062,37 @@ export default function WhatsappAutomation() {
           </TabsContent>
 
           {/* ════════════════════════════════════════════════════════════════════
-              ABA 3: FILA DE ENVIOS AGENDADOS COM AÇÃO "ENVIAR AGORA"
+              ABA 5: FILA PROGRAMADA & HISTÓRICO DE ENVIOS (UNIFICADO)
           ════════════════════════════════════════════════════════════════════ */}
-          <TabsContent value="queue" className="space-y-4">
+          <TabsContent value="queue_history" className="space-y-4">
+            <div className="flex items-center gap-2 p-1.5 rounded-2xl bg-[#F8FAFC] dark:bg-[#091E26]/80 border border-border w-fit">
+              <button
+                type="button"
+                onClick={() => setQueueSubTab("queue")}
+                className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                  queueSubTab === "queue"
+                    ? "bg-[#091E26] text-[#E5C98B] border-b-2 border-[#C5A059]"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                <Clock className="w-3.5 h-3.5" />
+                Fila Programada ({filteredQueue.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setQueueSubTab("history")}
+                className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                  queueSubTab === "history"
+                    ? "bg-[#091E26] text-[#E5C98B] border-b-2 border-[#C5A059]"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                <CheckCheck className="w-3.5 h-3.5" />
+                Histórico de Envios ({history.length})
+              </button>
+            </div>
+
+            {queueSubTab === "queue" && (
             <Card className="rounded-2xl border shadow-xs">
               <CardHeader className="pb-3">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -8029,12 +7304,9 @@ export default function WhatsappAutomation() {
                 )}
               </CardContent>
             </Card>
-          </TabsContent>
+            )}
 
-          {/* ════════════════════════════════════════════════════════════════════
-              ABA 4: HISTÓRICO DE ENVIOS
-          ════════════════════════════════════════════════════════════════════ */}
-          <TabsContent value="history" className="space-y-4">
+            {queueSubTab === "history" && (
             <Card className="rounded-2xl border shadow-xs">
               <CardHeader className="pb-3">
                 <div className="flex items-center justify-between">
@@ -8087,11 +7359,13 @@ export default function WhatsappAutomation() {
                 )}
               </CardContent>
             </Card>
+            )}
           </TabsContent>
 
         </Tabs>
             </>
-          )}
+            )
+          }}
         />
 
         {/* ════════════════════════════════════════════════════════════════════

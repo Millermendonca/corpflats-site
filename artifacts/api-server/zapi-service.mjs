@@ -18,7 +18,10 @@ import { getSmtpConfig, createTransporter, sendEmailAsync, renderWhatsAppMirrorE
 import { getKnownGoogleReviewAuthors } from "./google-places-reviews-service.mjs";
 import {
   getReservationAssistantConfig,
-  updateReservationAssistantConfig
+  updateReservationAssistantConfig,
+  getIsolatedSofiaModulesConfig,
+  updateIsolatedSofiaModulesConfig,
+  evaluateReservationAssistantGate
 } from "./reservation-assistant-service.mjs";
 import {
   normalizeGeminiModel,
@@ -31,6 +34,8 @@ import {
   generateAiWhatsAppResponse,
   generateIsolatedReservationAssistantResponse,
   processAiInboundMessage,
+  isPhoneAiTurnInFlight,
+  awaitPhoneAiTurnIdle,
   reprocessRetroactiveVehicleForReservation,
   reprocessPendingEmailCorrectionsFromWhatsAppHistory,
   DEFAULT_AI_CONFIG,
@@ -2188,6 +2193,11 @@ export function cleanWhatsAppPhone(rawPhone) {
     digits = digits.substring(1);
   }
   if (!digits) return "";
+
+  // Remove zero de operadora/DDD após DDI 55 (ex: +55 022 99999-1234 -> 5522999991234, +55 022 2722-1234 -> 552227221234)
+  if (/^550[1-9][1-9]\d{8,9}$/.test(digits)) {
+    digits = "55" + digits.substring(3);
+  }
 
   // Auto-correção de número EUA/Canadá (+1) de 11 dígitos que recebeu prefixo "55" indevidamente (ex: 5518323619294 -> 18323619294).
   // No Brasil, qualquer número de 13 dígitos começando com 55 é obrigatoriamente móvel (55 + DDD + 9XXXXXXXX, logo o 5º dígito é sempre '9').
@@ -17251,36 +17261,7 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
               }
             }
 
-            // 3. Assistente Ativa de Pré-Reservas:
-            // Se o operador enviou mensagem na conversa com o hóspede (ex: passou o orçamento que faltava)
-            // ou respondeu no próprio número do gestor para confirmar/editar uma proposta pendente
-            try {
-              if (isDeveloperPhone(cleanTarget, db)) {
-                preResFromMeResult = await handleManagerPreReservationReply({
-                  db,
-                  cleanTarget,
-                  messageText: incomingInfo.text,
-                  conv,
-                  sendZapiMessage,
-                  appendMessageFn: appendMessageToConversation,
-                  saveDatabase,
-                  createNotification
-                });
-              } else if (conv) {
-                await evaluateAndNotifyActivePreReservation({
-                  db,
-                  conv,
-                  cleanTarget,
-                  incomingInfo,
-                  saveDatabase,
-                  createNotification,
-                  sendZapiMessage,
-                  appendMessageFn: appendMessageToConversation
-                });
-              }
-            } catch (preResErr) {
-              console.warn("[Z-API Webhook fromMe] Erro ao processar Assistente Ativa de Pré-Reservas:", preResErr.message);
-            }
+            // 3. Assistente Ativa de Pré-Reservas legada removida (substituída pelo Assistente de Reservas Isolado).
           }
         }
       }
@@ -17332,21 +17313,24 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
         }
       }
 
-      try {
-        npsInboundResult = await processInboundSentimentAndNps({
-          db,
-          phone: cleanTarget,
-          senderName: incomingInfo.senderName || updatedConv?.name || "Hóspede",
-          text: incomingInfo.text,
-          messageId: incomingInfo.messageId,
-          timestamp: incomingInfo.timestamp || new Date().toISOString(),
-          updatedConv,
-          saveDatabase,
-          createNotification,
-          analyzeSentimentFn
-        });
-      } catch (err) {
-        console.warn("[Z-API Webhook AI] Erro ao processar sentimento:", err.message);
+      const isolatedModulesHook = getIsolatedSofiaModulesConfig(db);
+      if (isolatedModulesHook.npsAutoResponse !== false) {
+        try {
+          npsInboundResult = await processInboundSentimentAndNps({
+            db,
+            phone: cleanTarget,
+            senderName: incomingInfo.senderName || updatedConv?.name || "Hóspede",
+            text: incomingInfo.text,
+            messageId: incomingInfo.messageId,
+            timestamp: incomingInfo.timestamp || new Date().toISOString(),
+            updatedConv,
+            saveDatabase,
+            createNotification,
+            analyzeSentimentFn
+          });
+        } catch (err) {
+          console.warn("[Z-API Webhook AI] Erro ao processar sentimento:", err.message);
+        }
       }
     }
 
@@ -17390,7 +17374,7 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
     }
 
     // 4. Detecção de Previsão de Chegada para Check-in de Hoje (Priorização Automática de Limpeza apenas se for cedo / próximo das 14h)
-    if (!incomingInfo.fromMe && !incomingInfo.isGroup && incomingInfo.text && cleanTarget) {
+    if (!incomingInfo.fromMe && !incomingInfo.isGroup && incomingInfo.text && cleanTarget && getIsolatedSofiaModulesConfig(db).arrivalEstimateCapture !== false) {
       try {
         const { todayStr, timeStr } = getBrasiliaDateParts();
         const todayRes = (db.reservations || []).find(r => {
@@ -17452,11 +17436,10 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
     let aiProcessResult = null;
     const isSelfHotelTarget = isOwnHotelWhatsAppPhone(cleanTarget, db, req.body?.connectedPhone);
     const isReceptionBuildingTarget = isBuildingReceptionPhone(cleanTarget, db);
-    const isDevSelfTest = Boolean(
+      const isDevSelfTest = Boolean(
       incomingInfo.fromMe &&
       isDeveloperPhone(cleanTarget, db) &&
-      !isBot &&
-      !preResFromMeResult?.handled
+      !isBot
     );
     if (isSelfHotelTarget || isReceptionBuildingTarget || (!incomingInfo.fromMe && isBot)) {
       aiProcessResult = {
@@ -17531,32 +17514,51 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
             });
           }
           const entry = bufMap.get(cleanTarget);
-          entry.timer = setTimeout(async () => {
-            bufMap.delete(cleanTarget);
-            const nonPlaceholderTexts = entry.texts.filter(
-              t => Boolean(t) && !/^\[(image|audio|video|document|location)\]$/i.test(t)
-            );
-            const combinedText = nonPlaceholderTexts.length > 0
-              ? nonPlaceholderTexts.join("\n")
-              : entry.texts.filter(Boolean).join("\n");
-            try {
-              await processAiInboundMessage({
-                db,
-                incomingInfo: {
-                  ...entry.lastIncoming,
-                  text: combinedText,
-                  mediaAttachments: entry.mediaAttachments
-                },
-                cleanTarget,
-                saveDatabase,
-                createNotification,
-                sendZapiMessage,
-                appendMessageFn: appendMessageToConversation
-              });
-            } catch (aiErr) {
-              console.warn("[WhatsApp AI Debounced Received Webhook Error]:", aiErr.message);
-            }
-          }, debounceWindowMs);
+          const scheduleReceivedFlush = (delayMs) => {
+            const cur = bufMap.get(cleanTarget);
+            if (!cur) return;
+            cur.timer = setTimeout(async () => {
+              const activeEntry = bufMap.get(cleanTarget);
+              if (!activeEntry) return;
+              if (typeof isPhoneAiTurnInFlight === "function" && isPhoneAiTurnInFlight(cleanTarget)) {
+                activeEntry.timer = null;
+                awaitPhoneAiTurnIdle(cleanTarget)
+                  .catch(() => {})
+                  .finally(() => {
+                    const pending = bufMap.get(cleanTarget);
+                    if (pending && !pending.timer) {
+                      scheduleReceivedFlush(Math.min(1200, debounceWindowMs));
+                    }
+                  });
+                return;
+              }
+              bufMap.delete(cleanTarget);
+              const nonPlaceholderTexts = activeEntry.texts.filter(
+                t => Boolean(t) && !/^\[(image|audio|video|document|location)\]$/i.test(t)
+              );
+              const combinedText = nonPlaceholderTexts.length > 0
+                ? nonPlaceholderTexts.join("\n")
+                : activeEntry.texts.filter(Boolean).join("\n");
+              try {
+                await processAiInboundMessage({
+                  db,
+                  incomingInfo: {
+                    ...activeEntry.lastIncoming,
+                    text: combinedText,
+                    mediaAttachments: activeEntry.mediaAttachments
+                  },
+                  cleanTarget,
+                  saveDatabase,
+                  createNotification,
+                  sendZapiMessage,
+                  appendMessageFn: appendMessageToConversation
+                });
+              } catch (aiErr) {
+                console.warn("[WhatsApp AI Debounced Received Webhook Error]:", aiErr.message);
+              }
+            }, delayMs);
+          };
+          scheduleReceivedFlush(debounceWindowMs);
           aiProcessResult = { debounced: true, debounceWindowMs, bufferedMessages: entry.texts.length };
         } else {
           aiProcessResult = await processAiInboundMessage({
@@ -17781,33 +17783,51 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
                   timer: null
                 });
               }
-              const entry = bufMap.get(cleanTarget);
-              entry.timer = setTimeout(async () => {
-                bufMap.delete(cleanTarget);
-                const nonPlaceholderTexts = entry.texts.filter(
-                  t => Boolean(t) && !/^\[(image|audio|video|document|location)\]$/i.test(t)
-                );
-                const combinedText = nonPlaceholderTexts.length > 0
-                  ? nonPlaceholderTexts.join("\n")
-                  : entry.texts.filter(Boolean).join("\n");
-                try {
-                  await processAiInboundMessage({
-                    db,
-                    incomingInfo: {
-                      ...entry.lastIncoming,
-                      text: combinedText,
-                      mediaAttachments: entry.mediaAttachments || []
-                    },
-                    cleanTarget,
-                    saveDatabase,
-                    createNotification,
-                    sendZapiMessage,
-                    appendMessageFn: appendMessageToConversation
-                  });
-                } catch (aiErr) {
-                  console.warn("[WhatsApp AI Debounced Webhook Error]:", aiErr.message);
-                }
-              }, debounceWindowMs);
+              const scheduleFallbackFlush = (delayMs) => {
+                const cur = bufMap.get(cleanTarget);
+                if (!cur) return;
+                cur.timer = setTimeout(async () => {
+                  const activeEntry = bufMap.get(cleanTarget);
+                  if (!activeEntry) return;
+                  if (typeof isPhoneAiTurnInFlight === "function" && isPhoneAiTurnInFlight(cleanTarget)) {
+                    activeEntry.timer = null;
+                    awaitPhoneAiTurnIdle(cleanTarget)
+                      .catch(() => {})
+                      .finally(() => {
+                        const pending = bufMap.get(cleanTarget);
+                        if (pending && !pending.timer) {
+                          scheduleFallbackFlush(Math.min(1200, debounceWindowMs));
+                        }
+                      });
+                    return;
+                  }
+                  bufMap.delete(cleanTarget);
+                  const nonPlaceholderTexts = activeEntry.texts.filter(
+                    t => Boolean(t) && !/^\[(image|audio|video|document|location)\]$/i.test(t)
+                  );
+                  const combinedText = nonPlaceholderTexts.length > 0
+                    ? nonPlaceholderTexts.join("\n")
+                    : activeEntry.texts.filter(Boolean).join("\n");
+                  try {
+                    await processAiInboundMessage({
+                      db,
+                      incomingInfo: {
+                        ...activeEntry.lastIncoming,
+                        text: combinedText,
+                        mediaAttachments: activeEntry.mediaAttachments || []
+                      },
+                      cleanTarget,
+                      saveDatabase,
+                      createNotification,
+                      sendZapiMessage,
+                      appendMessageFn: appendMessageToConversation
+                    });
+                  } catch (aiErr) {
+                    console.warn("[WhatsApp AI Debounced Webhook Error]:", aiErr.message);
+                  }
+                }, delayMs);
+              };
+              scheduleFallbackFlush(debounceWindowMs);
             } else {
               try {
                 await processAiInboundMessage({
@@ -18214,40 +18234,7 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
         }
       }
 
-      // Assistente Ativa de Pré-Reservas: avalia a conversa após envio manual pelo Live Chat
-      try {
-        if (isDeveloperPhone(cleanPhone, db)) {
-          await handleManagerPreReservationReply({
-            db,
-            cleanTarget: cleanPhone,
-            messageText: finalMessage,
-            conv: updatedConv,
-            sendZapiMessage,
-            appendMessageFn: appendMessageToConversation,
-            saveDatabase,
-            createNotification
-          });
-        } else if (updatedConv) {
-          await evaluateAndNotifyActivePreReservation({
-            db,
-            conv: updatedConv,
-            cleanTarget: cleanPhone,
-            incomingInfo: {
-              fromMe: true,
-              text: finalMessage,
-              phone: cleanPhone,
-              senderName: "Operador",
-              timestamp: nowIso
-            },
-            saveDatabase,
-            createNotification,
-            sendZapiMessage,
-            appendMessageFn: appendMessageToConversation
-          });
-        }
-      } catch (preResChatErr) {
-        console.warn("[WhatsApp Live Chat] Erro ao processar Assistente Ativa de Pré-Reservas:", preResChatErr.message);
-      }
+      // Assistente Ativa de Pré-Reservas legada removida (substituída pelo Assistente de Reservas Isolado).
     }
 
     if (!db.whatsappHistory) db.whatsappHistory = [];
@@ -18451,6 +18438,7 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
     ensureDbDefaults();
     const aiConfig = getWhatsAppAiConfig(db);
     const reservationAssistant = getReservationAssistantConfig(db);
+    const isolatedModules = getIsolatedSofiaModulesConfig(db);
     const geminiKey = process.env.GEMINI_API_KEY || db.settings?.geminiApiKey || process.env.GOOGLE_AI_API_KEY;
     const aiCh = db.zapiConfig?.channels?.ai_agent;
     const rawModel = aiConfig.preferredModel || db.whatsappAiSettings?.preferredModel || db.whatsappAiSettings?.geminiModel || GEMINI_REASONING_MODEL;
@@ -18460,12 +18448,14 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
       aiConfig: {
         ...aiConfig,
         reservationAssistant,
+        isolatedModules,
         preferredModel: resolvedModel,
         trainingBlocks: db.whatsappAiSettings?.trainingBlocks || null,
         testModeOnly: aiCh ? Boolean(aiCh.testMode) : (aiConfig.testModeOnly ?? true),
         testAllowedPhones: aiCh && Array.isArray(aiCh.whitelist) ? aiCh.whitelist.join(", ") : (aiConfig.testAllowedPhones || "22998505276")
       },
       reservationAssistant,
+      isolatedModules,
       trainingBlocks: db.whatsappAiSettings?.trainingBlocks || null,
       geminiConfigured: Boolean(geminiKey),
       geminiModel: resolvedModel,
@@ -18493,6 +18483,36 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
     res.json({
       success: true,
       reservationAssistant: updated
+    });
+  });
+
+  // 1.6. Central Unificada dos Micro-Módulos Isolados da Sofia
+  app.get("/api/whatsapp/isolated-modules", (req, res) => {
+    const db = getDb();
+    ensureDbDefaults();
+    const aiConfig = getWhatsAppAiConfig(db);
+    const aiCh = db.zapiConfig?.channels?.ai_agent || {};
+    res.json({
+      success: true,
+      reservationAssistant: getReservationAssistantConfig(db),
+      isolatedModules: getIsolatedSofiaModulesConfig(db),
+      generalSofia: {
+        enabled: aiConfig.enabled !== false && aiCh.enabled !== false,
+        testMode: aiCh.testMode !== undefined ? Boolean(aiCh.testMode) : Boolean(aiConfig.testModeOnly),
+        mode: aiConfig.mode || "autonomous",
+        whitelist: Array.isArray(aiCh.whitelist) ? aiCh.whitelist : ["22998505276"]
+      }
+    });
+  });
+
+  app.post("/api/whatsapp/isolated-modules", (req, res) => {
+    const db = getDb();
+    ensureDbDefaults();
+    const updated = updateIsolatedSofiaModulesConfig(db, req.body || {});
+    saveDatabase("isolated_sofia_modules_updated");
+    res.json({
+      success: true,
+      isolatedModules: updated
     });
   });
 
@@ -18587,32 +18607,97 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
     }
 
     try {
-      const result = mode === "reservation_assistant"
-        ? await generateIsolatedReservationAssistantResponse({
-            db,
-            phone,
-            messageText: message,
-            history: Array.isArray(history) ? history : [],
-            quotedText,
-            isCopilot: true,
-            saveDatabase,
-            sendZapiMessage,
-            createNotification
-          })
-        : await generateAiWhatsAppResponse({
-            db,
-            phone,
-            messageText: message,
-            history: Array.isArray(history) ? history : [],
-            quotedText,
-            referenceMessageId,
-            isCopilot: true,
-            saveDatabase,
-            sendZapiMessage,
-            createNotification
+      const cleanSimPhone = cleanWhatsAppPhone(phone) || String(phone || "22998505276").replace(/\D/g, "");
+      const simHistory = Array.isArray(history) ? history : [];
+
+      if (mode === "reservation_assistant") {
+        // Avalia o Gate real (forçando enabled=true apenas para inspecionar se o assunto seria aceito ou bloqueado)
+        const realRaCfg = getReservationAssistantConfig(db);
+        const simDbProxy = {
+          ...db,
+          zapiConfig: {
+            ...(db.zapiConfig || {}),
+            reservationAssistant: { ...realRaCfg, enabled: true, testMode: false }
+          }
+        };
+        const simGuestContext = buildGuestContext({ db, phone: cleanSimPhone, history: simHistory });
+        const gateEval = evaluateReservationAssistantGate({
+          db: simDbProxy,
+          conv: simHistory.length > 0 ? { reservationAssistantSession: { active: true, updatedAt: new Date().toISOString() } } : null,
+          cleanTarget: cleanSimPhone,
+          incomingInfo: { text: message },
+          guestContext: simGuestContext,
+          isDev: false,
+          hasHumanOperator: false
+        });
+
+        if (!gateEval.eligible) {
+          const reasonLabels = {
+            operational_non_booking_topic: "Assunto operacional / estadia atual (ex.: late check-out, early check-in, Wi-Fi, manutenção, fiscal) — NÃO é tratado como nova reserva.",
+            active_guest_vague_greeting: "Saudação vaga de hóspede com reserva ativa — ignorada pelo Assistente de Reservas.",
+            active_guest_non_booking_message: "Hóspede já possui reserva ativa e não pediu uma nova reserva — fica para a recepção/Sofia Geral.",
+            vague_greeting_without_booking_intent: "Saudação vaga sem pedido de reserva — o módulo isolado aguarda intenção real de reserva.",
+            outside_business_hours_operate24h_off: "Fora do horário comercial (operação 24h desativada)."
+          };
+          return res.json({
+            success: true,
+            blockedByGate: true,
+            gateEvaluation: gateEval,
+            activeResponder: "Bloqueado pelo Gate (Silencioso no WhatsApp)",
+            replyText: `🛡️ [Simulação — Gate do Assistente de Reservas]\n\nEsta mensagem NÃO acionaria o Assistente de Reservas no WhatsApp real.\n\n• Motivo técnico: ${gateEval.reason}\n• Explicação: ${reasonLabels[gateEval.reason] || "Mensagem fora do escopo de novas reservas."}`,
+            guestContext: simGuestContext,
+            shouldHandover: false,
+            source: "reservation_assistant_gate_blocked",
+            modelUsed: "gate_filter",
+            functionCall: null,
+            functionResult: null
           });
+        }
+
+        const result = await generateIsolatedReservationAssistantResponse({
+          db,
+          phone: cleanSimPhone,
+          messageText: message,
+          history: simHistory,
+          quotedText,
+          isCopilot: true,
+          saveDatabase,
+          sendZapiMessage,
+          createNotification
+        });
+        return res.json({
+          success: true,
+          blockedByGate: false,
+          gateEvaluation: gateEval,
+          activeResponder: "Assistente de Reservas (Sofia Reservas • Isolado)",
+          replyText: result.replyText,
+          guestContext: result.guestContext,
+          shouldHandover: result.shouldHandover,
+          matchedKeyword: result.matchedKeyword,
+          source: result.source,
+          modelUsed: result.modelUsed,
+          functionCall: result.functionCall || null,
+          functionResult: result.functionResult || null,
+          geminiDiagnostics: result.geminiDiagnostics || null
+        });
+      }
+
+      const result = await generateAiWhatsAppResponse({
+        db,
+        phone: cleanSimPhone,
+        messageText: message,
+        history: simHistory,
+        quotedText,
+        referenceMessageId,
+        isCopilot: true,
+        saveDatabase,
+        sendZapiMessage,
+        createNotification
+      });
       res.json({
         success: true,
+        blockedByGate: false,
+        activeResponder: "Sofia Geral (Concierge Completo)",
         replyText: result.replyText,
         guestContext: result.guestContext,
         shouldHandover: result.shouldHandover,

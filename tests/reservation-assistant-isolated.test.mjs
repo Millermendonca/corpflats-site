@@ -4,8 +4,11 @@ import assert from "node:assert/strict";
 import {
   getReservationAssistantConfig,
   updateReservationAssistantConfig,
+  getIsolatedSofiaModulesConfig,
+  updateIsolatedSofiaModulesConfig,
   buildPublicFlatProfile,
   buildSafeFlatsKnowledgeBlock,
+  buildReservationAssistantSystemPrompt,
   computeDynamicPreReservationHold,
   resolveCrmFixedTariffForContact,
   evaluateReservationAssistantGate,
@@ -19,6 +22,8 @@ import {
 import {
   processAiInboundMessage,
   generateIsolatedReservationAssistantResponse,
+  evaluateAndNotifyActivePreReservation,
+  handleManagerPreReservationReply,
 } from "../artifacts/api-server/whatsapp-ai-service.mjs";
 
 import { evaluateZapiChannelPolicy } from "../artifacts/api-server/zapi-service.mjs";
@@ -583,4 +588,155 @@ test("6. Módulo isolado rodando com Sofia Geral OFF, Whitelist independente e f
   assert.equal(updatedCfg.enabled, false);
   assert.equal(getReservationAssistantConfig(db).holdPolicy.scarcityMinutes, 20);
   assert.equal(getReservationAssistantConfig(db).holdPolicy.longAdvanceHours, 96);
+});
+
+test("7. Bloqueio rigoroso de Late Check-out / Early Check-in / Assuntos Operacionais (nunca tratar como nova reserva)", async () => {
+  const db = createTestDb();
+  updateReservationAssistantConfig(db, { enabled: true, testMode: false });
+
+  const operationalPhrases = [
+    "Oi, queria saber sobre a possibilidade de late check-out hoje",
+    "Posso fazer late checkout até as 15h?",
+    "Tem como sair mais tarde no check-out?",
+    "Qual o horário do check-out?",
+    "Consigo fazer early check-in amanhã?",
+    "Posso entrar mais cedo antes das 14h?",
+    "Quero estender minha estadia por mais um dia",
+    "Preciso cancelar minha reserva",
+  ];
+
+  for (const text of operationalPhrases) {
+    const gateLead = evaluateReservationAssistantGate({
+      db,
+      cleanTarget: "5522991112222",
+      incomingInfo: { text },
+      guestContext: { hasReservation: false, stayStatus: "sem_reserva" },
+      isDev: false,
+    });
+    assert.equal(gateLead.eligible, false, `Deveria bloquear lead para: "${text}"`);
+    assert.equal(gateLead.reason, "operational_non_booking_topic", `Motivo incorreto para: "${text}"`);
+
+    // Mesmo se o desenvolvedor (22998505276) testar ou se houver sessão ativa anterior!
+    const gateDev = evaluateReservationAssistantGate({
+      db,
+      conv: { reservationAssistantSession: { active: true, updatedAt: new Date().toISOString() } },
+      cleanTarget: "5522998505276",
+      incomingInfo: { text },
+      guestContext: { hasReservation: true, stayStatus: "em_estadia" },
+      isDev: true,
+    });
+    assert.equal(gateDev.eligible, false, `Deveria bloquear dev/sessão ativa para: "${text}"`);
+    assert.equal(gateDev.reason, "operational_non_booking_topic");
+  }
+
+  // Já um pedido explícito de NOVA reserva por alguém hospedado continua funcionando
+  const explicitNew = evaluateReservationAssistantGate({
+    db,
+    cleanTarget: "5522991112222",
+    incomingInfo: { text: "Quero fazer uma nova reserva para semana que vem" },
+    guestContext: { hasReservation: true, stayStatus: "em_estadia" },
+    isDev: false,
+  });
+  assert.equal(explicitNew.eligible, true);
+});
+
+test("8. Prioridade do Assistente de Reservas sobre Sofia Geral (inclusive para teste do gestor 22998505276) + aposentadoria do agente antigo", async () => {
+  const db = createTestDb();
+  // Liga a Sofia Geral em Modo Teste (cenário exato que antes desviava 22998505276 para o agente antigo!)
+  db.zapiConfig.aiAgent.enabled = true;
+  db.zapiConfig.aiAgent.testMode = true;
+  db.zapiConfig.channels.ai_agent.enabled = true;
+  db.zapiConfig.channels.ai_agent.testMode = true;
+  updateReservationAssistantConfig(db, { enabled: true, testMode: true, whitelist: ["22998505276"] });
+
+  const sent = [];
+  const fakeSend = async (_cfg, payload) => {
+    sent.push(payload);
+    return { success: true, messageId: `m_${sent.length}` };
+  };
+  const mockAi = {
+    callGeminiAi: async () => ({
+      ok: true,
+      text: "Claro! Para consultar a disponibilidade, informe datas, 1 ou 2 pessoas, com ou sem café e, se forem 2 pessoas, cama Queen ou 2 camas de solteiro.",
+      model: "gemini-3.8-flash",
+    }),
+  };
+
+  // Gestor (22998505276) testa pedido de reserva -> DEVE cair no Assistente de Reservas Isolado (NÃO na Sofia Geral!)
+  const devBookingRes = await processAiInboundMessage({
+    db,
+    cleanTarget: "5522998505276",
+    incomingInfo: { fromMe: false, isGroup: false, text: "Quero reservar de 20 a 22 para 2 pessoas" },
+    sendZapiMessage: fakeSend,
+    aiClientMock: mockAi,
+  });
+  assert.equal(devBookingRes.handled, true);
+  assert.equal(devBookingRes.mode, "reservation_assistant_isolated");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].channelId, "reservation_assistant");
+
+  // Mesmo em modo copilot na Sofia Geral, Assistente de Reservas continua com prioridade!
+  db.zapiConfig.aiAgent.mode = "copilot";
+  const copilotBookingRes = await processAiInboundMessage({
+    db,
+    cleanTarget: "5522998505276",
+    incomingInfo: { fromMe: false, isGroup: false, text: "Quanto tá a diária para semana que vem?" },
+    sendZapiMessage: fakeSend,
+    aiClientMock: mockAi,
+  });
+  assert.equal(copilotBookingRes.handled, true);
+  assert.equal(copilotBookingRes.mode, "reservation_assistant_isolated");
+
+  // Agente antigo "Assistente Ativa de Pré-Reservas" está 100% aposentado
+  const legacyEval = await evaluateAndNotifyActivePreReservation({ db, conv: {}, cleanTarget: "5522991112222" });
+  assert.equal(legacyEval.retired, true);
+  assert.equal(legacyEval.triggered, false);
+  const legacyMgr = await handleManagerPreReservationReply({ db, cleanTarget: "5522998505276", messageText: "Sim" });
+  assert.equal(legacyMgr.retired, true);
+  assert.equal(legacyMgr.handled, false);
+});
+
+test("9. Proibição estrita de perguntar proativamente sobre 'cama Queen inteira' + Central de Micro-Módulos Isolados", async () => {
+  const db = createTestDb();
+  const prompt = buildReservationAssistantSystemPrompt(db, {});
+  assert.match(prompt, /PROIBIÇÃO ESTRITA SOBRE "CAMA QUEEN INTEIRA"/i);
+  assert.match(prompt, /JAMAIS pergunte de forma ativa\/proativa/i);
+
+  // Pergunta genérica sobre cama sem citar "inteira/unidas" NÃO despeja a explicação de cama inteira vs unidas
+  const ctx = makeSessionCtx(db, "5522999990000", true);
+  const genericBed = await executeRegisteredAgentTool(
+    "consultar_flats_caracteristicas",
+    { caracteristica_extra: "cama" },
+    ctx
+  );
+  assert.equal(genericBed.status, "SUCESSO_EXECUTADO");
+  assert.equal(/unidas/i.test(genericBed.instrucao_para_ia) && /temos \d+ unidade\(s\) com cama Queen inteira/i.test(genericBed.instrucao_para_ia), false);
+
+  // Pergunta EXPLÍCITA sobre cama inteira vs unidas responde com precisão do Raio-X
+  const explicitWholeBed = await executeRegisteredAgentTool(
+    "consultar_flats_caracteristicas",
+    { cama_inteira: true, caracteristica_extra: "cama inteira ou duas unidas" },
+    ctx
+  );
+  assert.equal(explicitWholeBed.status, "SUCESSO_EXECUTADO");
+  assert.match(explicitWholeBed.instrucao_para_ia, /cama Queen inteira/i);
+
+  // Micro-módulos isolados: persistência e sincronia bidirecional
+  const initialMods = getIsolatedSofiaModulesConfig(db);
+  assert.equal(initialMods.emailCorrection, true);
+  assert.equal(initialMods.npsAutoResponse, true);
+  assert.equal(initialMods.offlineNightTriage, true);
+
+  const updatedMods = updateIsolatedSofiaModulesConfig(db, {
+    otaAutoLink: false,
+    offlineNightTriage: false,
+    offlineNightTriageStart: "21:00",
+    offlineNightTriageEnd: "07:30",
+  });
+  assert.equal(updatedMods.otaAutoLink, false);
+  assert.equal(db.whatsappAiSettings.autoOtaLinkWhenAiDisabled, false);
+  assert.equal(updatedMods.offlineNightTriage, false);
+  assert.equal(db.zapiConfig.aiAgent.offlineAutoTriageEnabled, false);
+  assert.equal(db.zapiConfig.aiAgent.offlineAutoTriageStart, "21:00");
+  assert.equal(db.zapiConfig.aiAgent.offlineAutoTriageEnd, "07:30");
 });

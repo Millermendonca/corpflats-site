@@ -469,7 +469,8 @@ import {
   allocateFairShareFlat,
   routeToQuarantine,
   normalizeOtaBooking,
-  normalizeChannexBookingRevision
+  normalizeChannexBookingRevision,
+  sendOtaWelcomeMessageViaChannex
 } from "./wbp/inbox.mjs";
 import {
   generateReconciliationReport,
@@ -4219,8 +4220,8 @@ app.post("/api/wbp/quarantine/:id/resolve", async (req, res) => {
         guestId: matchedCrmGuest?.id || item.guestId || null,
         guestCode: matchedCrmGuest?.guestCode || item.guestCode || null,
         guestName: item.guestName,
-        guestEmail: item.guestEmail,
-        guestPhone: item.guestPhone,
+        guestEmail: item.guestEmail || matchedCrmGuest?.email || "",
+        guestPhone: item.guestPhone || matchedCrmGuest?.phone || matchedCrmGuest?.whatsapp || "",
         checkinDate: item.checkinDate,
         checkoutDate: item.checkoutDate,
         guestCount: (item.adults || 1) + (item.children || 0),
@@ -4317,6 +4318,45 @@ app.post("/api/wbp/quarantine/:id/resolve", async (req, res) => {
           checkoutDate: newRes.checkoutDate
         });
       } catch (_) {}
+
+      // Agenda fila futura e dispara imediatamente a régua WhatsApp + boas-vindas no chat oficial da OTA (Channex)
+      try {
+        if (typeof scheduleUpcomingReservationTriggers === "function") {
+          scheduleUpcomingReservationTriggers(db, saveDatabase);
+        }
+      } catch (schedErr) {
+        console.warn(`[WBP Quarantine] Aviso ao agendar régua WhatsApp (${newRes.code}):`, schedErr?.message || schedErr);
+      }
+
+      const hasQuarantineGuestContact = Boolean(
+        String(newRes.guestPhone || "").trim() || String(newRes.guestEmail || "").trim()
+      );
+      if (hasQuarantineGuestContact && typeof triggerImmediateWhatsApp === "function") {
+        Promise.resolve(
+          triggerImmediateWhatsApp(db, saveDatabase, "reservation_created", newRes)
+        ).catch((waErr) => {
+          console.warn(`[WBP Quarantine] Aviso ao disparar régua reservation_created (${newRes.code}):`, waErr?.message || waErr);
+        });
+      }
+
+      if (
+        req.body?.skipOtaChatWelcome !== true &&
+        newRes.channexBookingId &&
+        typeof sendOtaWelcomeMessageViaChannex === "function"
+      ) {
+        Promise.resolve(
+          sendOtaWelcomeMessageViaChannex({
+            db,
+            reservations: [newRes],
+            channexBookingId: newRes.channexBookingId,
+            channexClient,
+            saveDatabase,
+            baseUrl: db?.settings?.baseUrl || "https://corpflats.com.br"
+          })
+        ).catch((otaChatErr) => {
+          console.warn(`[WBP Quarantine] Aviso ao enviar boas-vindas no chat OTA (${newRes.channexBookingId}):`, otaChatErr?.message || otaChatErr);
+        });
+      }
 
       return res.json({
         success: true,

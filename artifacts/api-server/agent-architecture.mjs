@@ -1614,8 +1614,8 @@ export const consultarFlatsCaracteristicasTool = {
       precisa_microondas: { type: 'BOOLEAN', description: 'true se o cliente perguntou ou pediu flat com micro-ondas.' },
       precisa_liquidificador: { type: 'BOOLEAN', description: 'true se o cliente perguntou ou pediu flat com liquidificador.' },
       tipo_ar_condicionado: { type: 'STRING', description: 'split ou janela.' },
-      cama_inteira: { type: 'BOOLEAN', description: 'true se o cliente perguntou/pediu cama Queen inteira (não 2 solteiro unidas).' },
-      preferencia_cama: { type: 'STRING', description: 'casal, solteiro ou cama_inteira.' },
+      cama_inteira: { type: 'BOOLEAN', description: 'SOMENTE true se o cliente perguntou ou exigiu espontaneamente cama Queen inteira (sem união). NUNCA pergunte proativamente ao cliente se quer cama inteira.' },
+      preferencia_cama: { type: 'STRING', description: 'queen (cama Queen/casal padrão) ou solteiro (2 camas de solteiro). Só use cama_inteira se o cliente exigir espontaneamente.' },
       caracteristica_extra: { type: 'STRING', description: 'Qualquer outro item ou dúvida perguntada (ex: "varanda", "piscina", "fogao", "geladeira", "air fryer", "forno", "maquina de lavar", "ferro", "secador", "tv", "silencioso").' },
       data_checkin: { type: 'STRING', description: 'Data opcional de check-in (YYYY-MM-DD) para verificar disponibilidade real.' },
       data_checkout: { type: 'STRING', description: 'Data opcional de check-out (YYYY-MM-DD) para verificar disponibilidade real.' },
@@ -1799,12 +1799,16 @@ export const consultarFlatsCaracteristicasTool = {
       if (matchedCatalog.length > 0) {
         const wholeCount = allProfiles.filter((p) => p.isWholeQueenBed).length;
         const joinedCount = allProfiles.filter((p) => p.isJoinedSingleBeds).length;
-        const bedDetailNote = req.wantsWholeQueenBed || qNorm.includes('cama')
+        const askedAboutWholeOrJoinedBed = Boolean(
+          req.wantsWholeQueenBed ||
+          /\b(inteir[ao]|unid[ao]s?|junt[ao]s?|divis[aã]o|emenda|colch[aã]o)\b/i.test(qNorm)
+        );
+        const bedDetailNote = askedAboutWholeOrJoinedBed
           ? ` Sobre camas: temos ${wholeCount} unidade(s) com cama Queen inteira de fábrica e ${joinedCount} unidade(s) com 2 camas de solteiro que ficam unidas (ou podem ser separadas).`
           : '';
         const msg =
           `Confirme com clareza que temos ${matchedCatalog.length} unidade(s) no nosso catálogo que atendem ao requisito (${req.reasons.join(', ') || 'consultado'}), sujeitas à disponibilidade nas datas desejadas.${bedDetailNote} ` +
-          `REGRA: NÃO revele números específicos de flats. Peça as datas de entrada e saída (e os demais itens faltantes entre 1 ou 2 pessoas, com ou sem café, e cama Queen ou 2 solteiro se forem 2 pessoas) para checar se há unidade com essa característica livre e já passar o orçamento exato.`;
+          `REGRA: NÃO revele números específicos de flats e NUNCA pergunte proativamente se o cliente quer cama Queen inteira vs 2 solteiro unidas. Peça as datas de entrada e saída (e os demais itens faltantes entre 1 ou 2 pessoas, com ou sem café, e cama Queen ou 2 camas de solteiro se forem 2 pessoas) para checar se há unidade com essa característica livre e já passar o orçamento exato.`;
         return {
           status: 'SUCESSO_EXECUTADO',
           dados: {
@@ -1853,14 +1857,14 @@ export const consultarDisponibilidadeTool = {
       quantidade_hospedes: { type: 'NUMBER', description: 'Quantidade de hóspedes informada pelo cliente (1 ou 2 por flat).' },
       quantidade_flats: { type: 'NUMBER', description: 'Quantidade de flats desejados no pacote (padrão: 1).' },
       incluir_cafe: { type: 'BOOLEAN', description: 'Preferência de café da manhã se já informada pelo cliente (true=com café, false=sem café).' },
-      preferencia_cama: { type: 'STRING', description: 'Preferência de cama informada pelo cliente (casal, solteiro, cama_inteira).' },
+      preferencia_cama: { type: 'STRING', description: 'Preferência de cama: queen (padrão) ou solteiro (2 camas de solteiro). NUNCA pergunte proativamente por cama inteira vs unidas.' },
       flat_especifico: { type: 'STRING', description: 'Número do flat específico solicitado (ex: "712").' },
       andar_especifico: { type: 'NUMBER', description: 'Andar específico solicitado (ex: 10).' },
       preferencia_andar: { type: 'STRING', description: 'Preferência de andar: alto, medio ou baixo.' },
       precisa_microondas: { type: 'BOOLEAN', description: 'true se o cliente pediu flat com micro-ondas.' },
       precisa_liquidificador: { type: 'BOOLEAN', description: 'true se o cliente pediu flat com liquidificador.' },
       tipo_ar_condicionado: { type: 'STRING', description: 'split ou janela.' },
-      cama_inteira: { type: 'BOOLEAN', description: 'true se o cliente pediu cama Queen inteira (não 2 solteiro unidas).' },
+      cama_inteira: { type: 'BOOLEAN', description: 'SOMENTE true se o cliente espontaneamente exigiu cama Queen inteira (sem união). NUNCA pergunte proativamente ao cliente.' },
       caracteristica_extra: { type: 'STRING', description: 'Outra característica específica do Raio-X solicitada pelo cliente.' },
       flats: {
         type: 'ARRAY',
@@ -2145,6 +2149,48 @@ export const consultarDisponibilidadeTool = {
 
       const listaFlats = availableFlats.slice(0, 5).map((e) => e.profile.number);
       const allowRevealFlat = Boolean(req.flatNumber);
+
+      // Guarda de Reserva Existente (PRE_CHECKIN / IN_STAY): se o hóspede JÁ possui reserva ativa/futura
+      // exatamente para estas datas e pediu um flat específico (ex: "Gostaria do flat 907"),
+      // NUNCA abrir fluxo de nova reserva nem perguntar 1/2/3 (pessoas/café/cama) — orientar realocação direta!
+      const existingActiveRes = context?.reserva_ativa || context?.reserva_atual || null;
+      const isSameDatesAsExistingReservation = Boolean(
+        !context?.runtime?.isReservationAssistantMode &&
+        existingActiveRes &&
+        (context?.estado_atual === 'PRE_CHECKIN' || context?.estado_atual === 'IN_STAY_CONCIERGE') &&
+        String(existingActiveRes.data_checkin || '').slice(0, 10) === checkin &&
+        String(existingActiveRes.data_checkout || '').slice(0, 10) === checkout
+      );
+      if (isSameDatesAsExistingReservation && allowRevealFlat) {
+        const currentFlatLabel = existingActiveRes.nome_imovel || `Flat ${existingActiveRes.imovel_id || ''}`;
+        const existingCode = existingActiveRes.id || existingActiveRes.codigo || '';
+        const preCheckinDoneExisting = existingActiveRes.status_pre_checkin_fnrh === 'CONCLUIDO';
+        const msgReallocGuide =
+          `ATENÇÃO: Este hóspede JÁ possui a reserva confirmada *${existingCode}* exatamente para ${checkin} a ${checkout} (atualmente alocada no ${currentFlatLabel}). ` +
+          `O *Flat ${req.flatNumber}* está LIVRE nesse período! ` +
+          `NÃO abra fluxo de nova reserva, NÃO diga que "deixou reservado para garantir" e NÃO pergunte quantidade de hóspedes, café da manhã ou configuração de cama. ` +
+          `Se o hóspede solicitou ficar ou trocar para o Flat ${req.flatNumber}, chame IMEDIATAMENTE \`reallocateReservationFlat\` (reservationId: "${existingCode}", targetFlatNumber: "${req.flatNumber}") para efetivar a troca na reserva existente.` +
+          (preCheckinDoneExisting
+            ? ` (Lembrete: o Pré-Check-in Digital desta reserva JÁ ESTÁ CONCLUÍDO — não peça para preencher/adiantar novamente.)`
+            : '') +
+          ` Só inicie uma nova reserva se o cliente pedir explicitamente um segundo flat ou outra reserva adicional.`;
+        return {
+          status: 'SUCESSO_EXECUTADO',
+          dados: {
+            data_checkin: checkin,
+            data_checkout: checkout,
+            diarias,
+            unidades_disponiveis: availableFlats.length,
+            flat_solicitado_disponivel: true,
+            flat_solicitado: String(req.flatNumber),
+            reserva_existente_mesmas_datas: existingCode,
+            acao_recomendada: 'reallocateReservationFlat',
+          },
+          instrucao_para_ia: msgReallocGuide,
+          instrucao_resposta_ia: msgReallocGuide,
+        };
+      }
+
       const notaTwin = req.wantsTwin && twinFeeAmount > 0
         ? ` Informe que a montagem com 2 camas de solteiro está disponível mediante adicional de R$ ${twinFeeAmount.toFixed(2)} (${twinFeeType === 'per_night' ? 'por diária' : 'por estadia'}).`
         : '';
@@ -2634,7 +2680,7 @@ export const calcularOrcamentoTool = {
 
       if (enforceIntake && !intake.complete) {
         const msgFalta =
-          `ANTES de informar o orçamento final, pergunte de forma acolhedora e objetiva APENAS os dados que ainda faltam: ${intake.missing.join(', ')}.`;
+          `ANTES de informar o orçamento final, pergunte de forma acolhedora e objetiva APENAS os dados que ainda faltam: ${intake.missing.join(', ')}. (NUNCA pergunte se quer "cama Queen inteira" ou "2 solteiro unidas" — sobre cama, pergunte apenas "cama Queen ou 2 camas de solteiro".)`;
         return {
           status: 'BLOQUEADO_PELA_REGRA',
           codigo_regra_bloqueio: 'DADOS_OBRIGATORIOS_FALTANTES',
@@ -2783,14 +2829,14 @@ export const gerarLinkReservaTool = {
       quantidade_hospedes: { type: 'NUMBER', description: 'Qtd de hóspedes (1 ou 2 por flat).' },
       quantidade_flats: { type: 'NUMBER', description: 'Qtd de flats no pacote (padrão 1).' },
       incluir_cafe: { type: 'BOOLEAN', description: 'true=com café, false=somente hospedagem.' },
-      preferencia_cama: { type: 'STRING', description: 'casal, solteiro ou cama_inteira.' },
+      preferencia_cama: { type: 'STRING', description: 'queen (padrão) ou solteiro (2 camas de solteiro). NUNCA pergunte proativamente por cama inteira vs unidas.' },
       flat_especifico: { type: 'STRING', description: 'Número do flat específico solicitado (ex: "712"). Trava o quarto automaticamente.' },
       andar_especifico: { type: 'NUMBER', description: 'Andar específico solicitado (ex: 10). Trava o quarto automaticamente.' },
       preferencia_andar: { type: 'STRING', description: 'Preferência de andar (alto, medio ou baixo). Trava o quarto automaticamente.' },
       precisa_microondas: { type: 'BOOLEAN', description: 'true se o cliente pediu flat com micro-ondas. Trava o quarto automaticamente.' },
       precisa_liquidificador: { type: 'BOOLEAN', description: 'true se o cliente pediu flat com liquidificador. Trava o quarto automaticamente.' },
       tipo_ar_condicionado: { type: 'STRING', description: 'split ou janela. Trava o quarto automaticamente.' },
-      cama_inteira: { type: 'BOOLEAN', description: 'true se o cliente pediu cama Queen inteira (não 2 solteiro unidas). Trava o quarto automaticamente.' },
+      cama_inteira: { type: 'BOOLEAN', description: 'SOMENTE true se o cliente espontaneamente exigiu cama Queen inteira (sem união). NUNCA pergunte proativamente ao cliente.' },
       caracteristica_extra: { type: 'STRING', description: 'Outra característica específica do Raio-X solicitada pelo cliente.' },
       flats: {
         type: 'ARRAY',
@@ -3326,7 +3372,7 @@ export const gerarLinkReservaTool = {
 
       if (enforceIntake && !intake.complete) {
         const msgFalta =
-          `ANTES de simular ou gerar a pré-reserva, pergunte de forma acolhedora e objetiva APENAS os itens obrigatórios que ainda faltam: ${intake.missing.join(', ')}.`;
+          `ANTES de simular ou gerar a pré-reserva, pergunte de forma acolhedora e objetiva APENAS os itens obrigatórios que ainda faltam: ${intake.missing.join(', ')}. (NUNCA pergunte se quer "cama Queen inteira" ou "2 solteiro unidas" — sobre cama, pergunte apenas "cama Queen ou 2 camas de solteiro".)`;
         return {
           status: 'BLOQUEADO_PELA_REGRA',
           codigo_regra_bloqueio: 'DADOS_OBRIGATORIOS_FALTANTES',
@@ -10437,9 +10483,9 @@ export function ensureInstructionalToolResponse(actionName, rawResult) {
 export function buildStaticToolGuidelinesBlock() {
   return [
     `# DIRETRIZES OBRIGATÓRIAS DE TOOL CALLING`,
-    `1. Intenção -> Ferramenta: Chame imediatamente a tool adequada antes de responder para características/comodidades dos flats como micro-ondas, cama inteira, andar ou flat específico (\`consultar_flats_caracteristicas\`), vincular reserva OTA/código enviado pelo hóspede (\`vincular_reserva_por_codigo\`), veículo/garagem/e-mail/telefone (\`atualizar_dados_hospede\`), datas (\`alterar_datas_reserva\`, \`estender_estadia\`), horários (\`solicitar_early_checkin\`, \`solicitar_late_checkout\`), disponibilidade (\`consultar_disponibilidade\`), cotação (\`calcular_orcamento\`), fotos (\`enviar_midia_unidade\`), reserva/PIX (\`gerar_link_reserva\`), cartão NFC (\`resolver_problema_cartao_nfc\`), visita (\`autorizar_visita_temporaria\`), cancelamento (\`processar_cancelamento\`), limpeza (\`solicitar_limpeza_extra\`), manutenção (\`abrir_chamado_manutencao\`), achados (\`consultar_achados_e_perdidos\`) ou NFS-e/recibo (\`gerenciar_nota_fiscal_nfse\`). Nunca mande o cliente cadastrar veículo no link se já enviou os dados aqui.`,
-    `2. Continuidade Multi-Turn: Em respostas curtas a uma pergunta anterior (datas, placa/cor/flat do carro, confirmação de \`alerta_email_incorreto\` ou correção em \`alertas_telefone_hospede_invalido\`), acione imediatamente a tool correspondente.`,
-    `3. Sem saudação repetida: Em conversa em andamento, não repita "Olá, [Nome]!" nem se reapresente.`,
+    `1. Intenção -> Ferramenta: Chame imediatamente a tool adequada antes de responder para troca de flat em reserva já existente (\`reallocateReservationFlat\`), características/comodidades dos flats como micro-ondas, cama inteira, andar ou flat específico (\`consultar_flats_caracteristicas\`), vincular reserva OTA/código enviado pelo hóspede (\`vincular_reserva_por_codigo\`), veículo/garagem/e-mail/telefone (\`atualizar_dados_hospede\`), datas (\`alterar_datas_reserva\`, \`estender_estadia\`), horários (\`solicitar_early_checkin\`, \`solicitar_late_checkout\`), disponibilidade (\`consultar_disponibilidade\`), cotação (\`calcular_orcamento\`), fotos (\`enviar_midia_unidade\`), reserva/PIX (\`gerar_link_reserva\`), cartão NFC (\`resolver_problema_cartao_nfc\`), visita (\`autorizar_visita_temporaria\`), cancelamento (\`processar_cancelamento\`), limpeza (\`solicitar_limpeza_extra\`), manutenção (\`abrir_chamado_manutencao\`), achados (\`consultar_achados_e_perdidos\`) ou NFS-e/recibo (\`gerenciar_nota_fiscal_nfse\`). Nunca mande o cliente cadastrar veículo no link se já enviou os dados aqui.`,
+    `2. Continuidade Multi-Turn & Despedidas: Em respostas curtas a uma pergunta anterior (datas, placa/cor/flat do carro, confirmação de \`alerta_email_incorreto\` ou correção em \`alertas_telefone_hospede_invalido\`), acione imediatamente a tool correspondente. Se o hóspede enviar apenas uma despedida curta ("Boa noite", "Obrigada", "Até lá") logo após você já ter encerrado o atendimento, retribua de forma breve e calorosa sem perguntar novamente "Como posso te ajudar hoje?".`,
+    `3. Sem saudação repetida & Pré-Check-in já concluído: Em conversa em andamento, não repita "Olá, [Nome]!" nem se reapresente. Se \`status_pre_checkin_fnrh\` for \`CONCLUIDO\`, NUNCA peça nem sugira ao hóspede fazer ou "adiantar" o pré-check-in novamente. Se o hóspede já estiver em \`PRE_CHECKIN\` com reserva confirmada e pedir um flat específico (ex: "Gostaria do flat 907"), trate como troca de flat da reserva atual via \`reallocateReservationFlat\` — NUNCA abra fluxo de nova reserva nem pergunte hóspedes/café/cama sem ele pedir explicitamente uma 2ª reserva.`,
     `4. Acesso: Exclusivamente por Cartão NFC na recepção 24h (nunca mencione senha de porta).`,
     `5. Duas etapas: Para custos ou mudanças de data, simule primeiro (\`confirmacao_hospede: false\` / \`efetivar_alteracao: false\`) e só efetive após "sim" explícito.`,
     `6. Retorno Instrucional: Siga estritamente \`instrucao_para_ia\` e nunca contorne \`BLOQUEADO_PELA_REGRA\`.`,
@@ -10485,10 +10531,21 @@ export function buildDynamicSessionStateBlock(context, manualImovel = '') {
       ].join('\n')
     : '';
 
+  const preCheckinStateGuard = hasActiveOrFuture && estado === 'PRE_CHECKIN'
+    ? [
+        `# REGRAS ATIVAS DE RESERVA FUTURA (PRE_CHECKIN):`,
+        `- Este hóspede JÁ possui reserva confirmada (${context?.reserva_atual?.id || context?.reserva_ativa?.id || ''}). Se ele pedir um número de flat específico (ex.: "Gostaria do flat 907"), use \`reallocateReservationFlat\` na reserva existente — NÃO trate como nova reserva nem pergunte hóspedes/café/cama.`,
+        ...((context?.reserva_atual?.status_pre_checkin_fnrh === 'CONCLUIDO' || context?.reserva_ativa?.status_pre_checkin_fnrh === 'CONCLUIDO')
+          ? [`- O Pré-Check-in Digital desta reserva JÁ ESTÁ CONCLUÍDO (\`CONCLUIDO\`): NÃO ofereça nem peça para o hóspede fazer/adiantar o pré-check-in novamente.`]
+          : []),
+      ].join('\n')
+    : '';
+
   return [
     manualImovel ? `# MANUAL DO IMÓVEL\n${manualImovel}` : '',
     `# SESSÃO [${modoLabel}] | AGORA: ${minuteIso} | HOJE: ${todayIso} | AMANHÃ: ${tomorrowIso} | D+2: ${addDaysIso(todayIso, 2)}`,
     noActiveReservationGuard,
+    preCheckinStateGuard,
     `# CONTEXTO DO HÓSPEDE (ZERO-ASK — não pergunte o que já consta abaixo):`,
     jsonContext,
   ]

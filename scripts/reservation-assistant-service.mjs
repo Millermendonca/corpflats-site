@@ -251,6 +251,93 @@ export function updateReservationAssistantConfig(db, updates = {}) {
   return current;
 }
 
+export const DEFAULT_ISOLATED_SOFIA_MODULES = {
+  emailCorrection: true,
+  guestPhoneCapture: true,
+  vehicleCapture: true,
+  otaAutoLink: true,
+  fiscalMissingDoc: true,
+  npsAutoResponse: true,
+  arrivalEstimateCapture: true,
+  offlineNightTriage: true,
+  offlineNightTriageStart: "20:00",
+  offlineNightTriageEnd: "08:00",
+};
+
+/**
+ * Retorna a configuração unificada de todos os micro-módulos isolados da Sofia
+ * (que operam de forma independente da Sofia geral completa).
+ */
+export function getIsolatedSofiaModulesConfig(db) {
+  if (!db) return { ...DEFAULT_ISOLATED_SOFIA_MODULES };
+  if (!db.whatsappAiSettings) db.whatsappAiSettings = {};
+  const existing = db.whatsappAiSettings.isolatedModules && typeof db.whatsappAiSettings.isolatedModules === "object"
+    ? db.whatsappAiSettings.isolatedModules
+    : {};
+  const aiAgent = db.zapiConfig?.aiAgent || {};
+
+  const normalized = {
+    emailCorrection: existing.emailCorrection !== false,
+    guestPhoneCapture: existing.guestPhoneCapture !== false,
+    vehicleCapture: existing.vehicleCapture !== false,
+    otaAutoLink: existing.otaAutoLink !== undefined
+      ? Boolean(existing.otaAutoLink)
+      : (db.whatsappAiSettings.autoOtaLinkWhenAiDisabled !== false),
+    fiscalMissingDoc: existing.fiscalMissingDoc !== false,
+    npsAutoResponse: existing.npsAutoResponse !== false,
+    arrivalEstimateCapture: existing.arrivalEstimateCapture !== false,
+    offlineNightTriage: existing.offlineNightTriage !== undefined
+      ? Boolean(existing.offlineNightTriage)
+      : (aiAgent.offlineAutoTriageEnabled !== false),
+    offlineNightTriageStart: String(existing.offlineNightTriageStart || aiAgent.offlineAutoTriageStart || DEFAULT_ISOLATED_SOFIA_MODULES.offlineNightTriageStart),
+    offlineNightTriageEnd: String(existing.offlineNightTriageEnd || aiAgent.offlineAutoTriageEnd || DEFAULT_ISOLATED_SOFIA_MODULES.offlineNightTriageEnd),
+  };
+
+  db.whatsappAiSettings.isolatedModules = normalized;
+  return normalized;
+}
+
+/**
+ * Atualiza um ou mais micro-módulos isolados da Sofia mantendo sincronia bidirecional
+ * com os campos legados correspondentes (`autoOtaLinkWhenAiDisabled`, `offlineAutoTriage*`).
+ */
+export function updateIsolatedSofiaModulesConfig(db, updates = {}) {
+  const current = getIsolatedSofiaModulesConfig(db);
+  if (!updates || typeof updates !== "object") return current;
+
+  const boolKeys = [
+    "emailCorrection",
+    "guestPhoneCapture",
+    "vehicleCapture",
+    "otaAutoLink",
+    "fiscalMissingDoc",
+    "npsAutoResponse",
+    "arrivalEstimateCapture",
+    "offlineNightTriage",
+  ];
+  for (const k of boolKeys) {
+    if (updates[k] !== undefined) {
+      current[k] = Boolean(updates[k]);
+    }
+  }
+  if (typeof updates.offlineNightTriageStart === "string" && /^\d{2}:\d{2}$/.test(updates.offlineNightTriageStart.trim())) {
+    current.offlineNightTriageStart = updates.offlineNightTriageStart.trim();
+  }
+  if (typeof updates.offlineNightTriageEnd === "string" && /^\d{2}:\d{2}$/.test(updates.offlineNightTriageEnd.trim())) {
+    current.offlineNightTriageEnd = updates.offlineNightTriageEnd.trim();
+  }
+
+  db.whatsappAiSettings.isolatedModules = current;
+  db.whatsappAiSettings.autoOtaLinkWhenAiDisabled = current.otaAutoLink;
+  if (!db.zapiConfig) db.zapiConfig = {};
+  if (!db.zapiConfig.aiAgent) db.zapiConfig.aiAgent = {};
+  db.zapiConfig.aiAgent.offlineAutoTriageEnabled = current.offlineNightTriage;
+  db.zapiConfig.aiAgent.offlineAutoTriageStart = current.offlineNightTriageStart;
+  db.zapiConfig.aiAgent.offlineAutoTriageEnd = current.offlineNightTriageEnd;
+
+  return current;
+}
+
 /**
  * Infere o andar a partir do campo `floor` ou do número do flat (ex: "113" -> 1, "712" -> 7, "1304" -> 13).
  */
@@ -1160,7 +1247,7 @@ export function buildSafeFlatsKnowledgeBlock(db) {
     `  - Com Micro-ondas (${microFlats.length}): ${microFlats.length > 0 ? microFlats.join(", ") : "nenhum cadastrado atualmente no Raio-X"}.`,
     `  - Com Liquidificador (${blenderFlats.length}): ${blenderFlats.length > 0 ? blenderFlats.join(", ") : "nenhum cadastrado atualmente no Raio-X"}.`,
     `  - Ar Split (${splitFlats.length}) vs Ar Janela (${janelaFlats.length}).`,
-    `  - Cama Queen Inteira de fábrica (${wholeQueenFlats.length}) vs 2 Solteiro unidas/separáveis (${twinCapableFlats.length}).`,
+    `  - Cama Queen Inteira de fábrica (${wholeQueenFlats.length}) vs 2 Solteiro unidas/separáveis (${twinCapableFlats.length}) — USO ESTRITAMENTE PASSIVO: NUNCA pergunte proativamente se o cliente quer cama inteira vs unidas; só use essa informação se o próprio cliente perguntar/exigir.`,
     ...(flatsSummaryLines.length > 0
       ? [
           `• DETALHES POR UNIDADE (Raio-X público — NUNCA revele número do flat antes do pagamento, exceto se o cliente pediu aquele número específico):`,
@@ -1215,31 +1302,55 @@ export function evaluateReservationAssistantGate({
     return { eligible: false, reason: "empty_message" };
   }
 
-  // Verifica se há sessão ativa recente do Assistente de Reservas (continuidade multi-turn)
+  // Verifica se o Assistente está configurado apenas para horário comercial quando operate24h === false
   const nowMs = Date.now() + Number(globalThis.__simulatedTimeOffsetMs || 0);
+  if (cfg.operate24h === false && !isDev) {
+    const brParts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/Sao_Paulo",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).formatToParts(new Date(nowMs));
+    const hr = Number(brParts.find((p) => p.type === "hour")?.value || 12) % 24;
+    if (hr < 8 || hr >= 20) {
+      return { eligible: false, reason: "outside_business_hours_operate24h_off" };
+    }
+  }
+
+  // Verifica se há sessão ativa recente do Assistente de Reservas (continuidade multi-turn)
   const ttlMs = (cfg.sessionTtlMinutes || 120) * 60 * 1000;
   const sess = conv?.reservationAssistantSession || null;
   const lastTouchMs = sess?.updatedAt ? new Date(sess.updatedAt).getTime() : 0;
   const sessionActive = Boolean(sess?.active && lastTouchMs > 0 && nowMs - lastTouchMs <= ttlMs);
 
-  // Sinais claros de assunto estritamente operacional / estadia / fiscal / OTA (NÃO é nova reserva!)
+  // Sinais inequívocos de NOVA reserva (usados para desambiguar hóspedes já hospedados ou pedidos compostos)
+  const explicitNewReservationPhrase = /\b(nova\s+reserva|outra\s+reserva|fazer\s+(uma\s+)?(nova\s+)?reserva|quero\s+reservar|gostaria\s+de\s+reservar|preciso\s+reservar|reservar\s+(um|outro|mais\s+um)\s+(flat|apartamento|quarto)|cotac(a|ao)\s+para\s+outra\s+data)\b/i;
+
+  // Sinais estritamente operacionais / estadia atual / late check-out / early check-in / alteração / fiscal / OTA
+  // REGRA CRÍTICA: avaliado ANTES de explicitReservationSignal e ANTES de sessionActive para que dúvidas de
+  // late check-out, early check-in, extensão ou estadia em andamento JAMAIS sejam interpretadas como nova reserva!
+  const strictlyOperationalSignal = /\b(late\s*check-?out|check-?out\s*tardio|saida\s*(tardia|mais\s+tarde|estendida|prolongada|apos|depois)|sair\s+(mais\s+tarde|depois\s+d[ao]s?\s*\d|apos\s+as?\s*\d|as\s+1[3-9]|as\s+2[0-3])|ficar\s+ate\s*(as?\s*\d|mais\s+tarde|depois)|early\s*check-?in|check-?in\s*antecipad[oa]|entrada\s*antecipada|entrar\s+(mais\s+cedo|antes\s+d[ao]s?\s*\d)|(estender|prorrogar|prolongar|esticar)\s+(a\s+|minha\s+|mais\s+)?(estadia|reserva|diaria|permanencia|um\s+dia|uma\s+diaria)|(alterar|mudar|remarcar|cancelar)\s+(a\s+|minha\s+)?reserva|pre-?check-?in|ficha\s+de\s+hospede|fnrh|assinatura\s+digital|codigo\s+otp|senha\s+do\s+wi-?fi|wi-?fi\s+nao|cartao\s+nfc|fechadura|trancad[oa]|nota\s+fiscal|nfse|recibo\s+da|fatura\s+da|boleto\s+da|comprovante|ja\s+paguei|fiz\s+o\s+pix|paguei\s+o\s+pix|vazamento|chuveiro\s+(queim|nao\s+esquenta)|ar[\s-]*(?:condicionado)?\s*(?:nao\s+gela|pingando|quebrad|defeito)|toalha\s+extra|limpeza\s+do\s+quarto|camareira|achados\s+e\s+perdidos|esqueci\s+no\s+flat|meu\s+check-?out|ja\s+sai(\s+do\s+flat)?|devolvi\s+o\s+cartao|placa\s+do\s+carro|liberar\s+garagem|codigo\s+da\s+booking|codigo\s+do\s+airbnb|hm[a-z0-9]{6,}|pedido\s+de\s+cafe|bandeja\s+de\s+cafe|frigobar|anserve|estou\s+hospedad[oa]|estou\s+no\s+flat)\b/i.test(textNorm);
+
+  // Pergunta isolada sobre horário de check-out/saída (sem menção de querer reservar) também é operacional
+  const isolatedCheckoutTimingQuestion = /\b(horario|hora|possibilidade|tem\s+como|posso|consigo|da\s+pra|daria\s+para)\b[\s\S]{0,40}\b(check-?out|saida)\b/i.test(textNorm) && !explicitNewReservationPhrase.test(textNorm);
+
+  if ((strictlyOperationalSignal || isolatedCheckoutTimingQuestion) && !explicitNewReservationPhrase.test(textNorm)) {
+    return { eligible: false, reason: "operational_non_booking_topic", sessionActive };
+  }
+
   const hasActiveStay = Boolean(
     guestContext &&
     guestContext.hasReservation &&
     !guestContext.isCheckoutCompleted &&
     ["em_estadia", "checkout_hoje", "checkin_hoje", "reserva_futura"].includes(guestContext.stayStatus)
   );
-  const explicitOperationalSignal = /\b(senha\s+do\s+wi-?fi|wi-?fi\s+nao|cartao\s+nfc|fechadura\s+trav|trancad[oa]|nota\s+fiscal|nfse|recibo\s+da\s+estadia|fatura\s+da\s+estadia|boleto\s+da\s+estadia|vazamento|chuveiro\s+(queim|nao\s+esquenta)|ar\s+(nao\s+gela|pingando)|toalha\s+extra|limpeza\s+do\s+quarto|achados\s+e\s+perdidos|esqueci\s+no\s+flat|meu\s+check-?out|ja\s+sai\s+do\s+flat|devolvi\s+o\s+cartao|cancelar\s+minha\s+reserva|alterar\s+minha\s+reserva|estender\s+minha\s+estadia|prorrogar\s+minha|placa\s+do\s+carro|liberar\s+garagem|codigo\s+da\s+booking|codigo\s+do\s+airbnb|hm[a-z0-9]{6,})\b/i.test(textNorm);
 
   // Sinais claros de intenção de nova reserva / cotação / disponibilidade / características pré-reserva
-  const explicitReservationSignal = /\b(reserv(a|ar|o|ando)|pre-?reserva|diari(a|as)|orcamento|cotac(a|ao|oes)|quanto\s+(custa|fica|esta|ta|sai|e\s+a)|valor(es)?\s*(da|das|de|do|dos)?\s*(diaria|hospedagem|flat|estadia|apartamento|pernoite)|preco|tarifa|disponib|tem\s+(vaga|flat|apartamento|quarto|dispon)|vaga\s+(para|pro|pra|dia|no|em|de)|hospedar|hospedagem|pernoite|check-?in|check-?out|com\s+cafe|sem\s+cafe|cama\s+(queen|casal|inteira|solteiro)|duas\s+camas|2\s+camas|micro-?ondas|liquidificador|ar\s+split|andar\s+(alto|baixo|\d)|flat\s+\d{3,4}|fotos?\s+(do|dos|de)\s+flat|pacote\s+de\s+\d+\s+flat|preciso\s+de\s+\d+\s+(flat|quarto|apartamento))\b/i.test(textNorm);
+  // (Removido bare `check-in|check-out` para jamais confundir late check-out / early check-in com nova reserva!)
+  const explicitReservationSignal = /\b(reserv(a|ar|o|ando)|pre-?reserva|diari(a|as)|orcamento|cotac(a|ao|oes)|quanto\s+(custa|fica|esta|ta|sai|e\s+a)|valor(es)?\s*(da|das|de|do|dos)?\s*(diaria|hospedagem|flat|estadia|apartamento|pernoite)|preco|tarifa|disponib|tem\s+(vaga|flat|apartamento|quarto|dispon)|vaga\s+(para|pro|pra|dia|no|em|de)|hospedar|hospedagem|pernoite|(?:check-?in|entrada)\s+(?:dia|em|no\s+dia|para\s+o?\s*dia|\d{1,2}\/\d{1,2})|com\s+cafe|sem\s+cafe|cama\s+(queen|casal|inteira|solteiro)|duas\s+camas|2\s+camas|micro-?ondas|liquidificador|ar\s+split|andar\s+(alto|baixo|\d)|flat\s+\d{3,4}|fotos?\s+(do|dos|de)\s+flat|pacote\s+de\s+\d+\s+flat|preciso\s+de\s+\d+\s+(flat|quarto|apartamento))\b/i.test(textNorm);
 
   // Saudação pura/vaga sem nenhum pedido (ex: "oi", "olá", "bom dia", "boa tarde", "tudo bem?")
   const isPureGreeting = /^(oi+|ol[aá]+|bom\s+dia|boa\s+tarde|boa\s+noite|tudo\s+bem|td\s+bem|opa|e\s+ai|hello|hi|ola\s+tudo\s+bem|bom\s+dia\s+tudo\s+bem|boa\s+tarde\s+tudo\s+bem|boa\s+noite\s+tudo\s+bem)[!?.?,\s]*$/i.test(textNorm);
-
-  if (explicitOperationalSignal && !explicitReservationSignal) {
-    return { eligible: false, reason: "operational_non_booking_topic", sessionActive };
-  }
 
   if (sessionActive) {
     return {
@@ -1248,6 +1359,19 @@ export function evaluateReservationAssistantGate({
       sessionActive: true,
       needsLlmIntentCheck: false,
     };
+  }
+
+  // Para hóspedes reais já com reserva ativa/futura, só aciona se houver pedido EXPLÍCITO de nova/outra reserva
+  if (hasActiveStay && !isDev) {
+    if (explicitNewReservationPhrase.test(textNorm)) {
+      return {
+        eligible: true,
+        reason: "active_guest_explicit_new_booking",
+        sessionActive: false,
+        needsLlmIntentCheck: false,
+      };
+    }
+    return { eligible: false, reason: isPureGreeting ? "active_guest_vague_greeting" : "active_guest_non_booking_message" };
   }
 
   if (explicitReservationSignal) {
@@ -1260,13 +1384,8 @@ export function evaluateReservationAssistantGate({
   }
 
   if (isPureGreeting) {
-    // Regra acordada: saudações vagas não acionam o Assistente de Reservas isolado (especialmente de hóspedes ativos)
+    // Regra acordada: saudações vagas não acionam o Assistente de Reservas isolado
     return { eligible: false, reason: hasActiveStay ? "active_guest_vague_greeting" : "vague_greeting_without_booking_intent" };
-  }
-
-  if (hasActiveStay) {
-    // Quem já tem reserva ativa sem mencionar nova reserva/cotação fica para humano/operacional
-    return { eligible: false, reason: "active_guest_non_booking_message" };
   }
 
   // Mensagem não-saudação de lead/ex-hóspede sem reserva ativa: permite classificação rápida via LLM leve
@@ -1305,19 +1424,20 @@ export function buildReservationAssistantSystemPrompt(db, aiConfig = {}, crmFixe
     `Seu papel neste módulo isolado é EXCLUSIVAMENTE atender solicitações de reserva, tirar dúvidas pré-reserva sobre os flats/hospedagem, calcular orçamentos exatos e criar pré-reservas.`,
     ``,
     `# REGRAS INVIOLÁVEIS DO ASSISTENTE DE RESERVAS`,
-    `1. **Escopo Estrito (Reservas & Pré-Reserva)**:`,
+    `1. **Escopo Estrito (APENAS Novas Reservas & Pré-Reserva)**:`,
     `   - Responda apenas solicitações de novas reservas, disponibilidade, valores, características dos flats, fotos e regras pré-reserva (check-in/out, café, garagem, pets, cancelamento, lazer, localização).`,
-    `   - Se o cliente mudar para assunto operacional/estadia atual (Wi-Fi de flat atual, cartão NFC, manutenção, nota fiscal de estadia anterior, reclamação) ou pedir atendente humano, acione \`notificar_administrador\` e transfira com simpatia.`,
+    `   - **NUNCA confunda assuntos de estadia atual com nova reserva**: se o cliente perguntar sobre *late check-out*, *early check-in*, *estender/alterar/cancelar reserva já feita*, Wi-Fi de flat atual, cartão NFC, manutenção, nota fiscal de estadia anterior, reclamação ou pedir atendente humano, acione \`notificar_administrador\` e transfira com simpatia sem oferecer nova reserva.`,
     `2. **Coleta Obrigatória Inteligente dos 4 Dados (ANTES de cotar valor final ou pré-reservar)**:`,
     `   - Antes de chamar \`calcular_orcamento\` ou \`gerar_link_reserva\`, certifique-se de ter:`,
     `     1) **Datas de entrada e saída** (check-in e check-out);`,
     `     2) **Quantidade de pessoas** (1 ou 2 pessoas por flat — ou mais se for pacote multi-flat);`,
     `     3) **Com ou sem café da manhã** (servido via bandeja no flat das 05:00 às 09:30);`,
-    `     4) **Tipo de cama** (cama Queen ou 2 camas de solteiro) — **pergunte sempre** que houver 2 pessoas OU quando ainda não souber quantas pessoas são. Se o cliente já informou que é para **1 pessoa**, assuma cama Queen automaticamente sem perguntar cama (a menos que ele peça diferente).`,
+    `     4) **Tipo de cama** — pergunte EXCLUSIVAMENTE **"cama Queen ou 2 camas de solteiro"** (apenas quando houver 2 pessoas OU quando ainda não souber quantas pessoas são). Se o cliente já informou que é para **1 pessoa**, assuma cama Queen automaticamente sem perguntar cama (a menos que ele peça diferente).`,
+    `   - **PROIBIÇÃO ESTRITA SOBRE "CAMA QUEEN INTEIRA"**: JAMAIS pergunte de forma ativa/proativa se o cliente quer "cama Queen inteira", "colchão inteiro" ou "2 camas de solteiro unidas"! Na pergunta de cama, diga APENAS *"cama Queen ou 2 camas de solteiro"*. Só fale sobre "cama inteira vs 2 solteiro unidas" se o próprio cliente perguntar ou exigir isso espontaneamente!`,
     `   - **Regra Zero-Redundância**: pergunte APENAS os itens que o cliente ainda não informou, de forma natural, acolhedora e concisa em uma única mensagem.`,
     `   - Se o cliente perguntar apenas "quanto é a diária?" sem datas/itens, acolha com simpatia e peça os dados faltantes para consultar a disponibilidade real e passar o valor exato (não chute tabela genérica).`,
     `3. **Conhecimento Completo dos Flats Sob Demanda (Sem Despejar Tudo)**:`,
-    `   - Você conhece todos os detalhes de todos os flats (Camada 1 padrão + Camada 2 Raio-X), MAS **nunca** despeje uma lista longa de comodidades sem o cliente perguntar.`,
+    `   - Você conhece todos os detalhes de todos os flats (Camada 1 padrão + Camada 2 Raio-X), MAS **nunca** despeje uma lista longa de comodidades nem pergunte proativamente por micro-ondas, liquidificador, ar Split ou cama inteira sem o cliente puxar o assunto.`,
     `   - Quando o cliente perguntar por qualquer característica (ex.: micro-ondas, liquidificador, ar Split/Janela, cama inteira vs 2 solteiro unidas, andar específico/alto/baixo, flat específico, varanda, piscina, etc.), consulte \`consultar_flats_caracteristicas\` ou \`consultar_disponibilidade\` passando os requisitos exatos.`,
     `   - **Número do Flat**: NUNCA informe o número do flat antes do pagamento — a ÚNICA exceção é quando o próprio cliente pediu aquele número específico (ex.: "Quero o 712"). Se ele pediu uma característica (ex.: "com micro-ondas", "cama inteira", "andar alto"), confirme apenas que temos unidade disponível com o que ele pediu e que o flat ficará travado para garantir essa preferência.`,
     `   - **Indisponibilidade de Requisito/Flat Específico**: seja 100% transparente se o flat ou item pedido não estiver livre naquelas datas e ofereça educadamente as alternativas disponíveis retornadas pela ferramenta.`,

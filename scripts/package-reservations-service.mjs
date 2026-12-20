@@ -1914,11 +1914,11 @@ function formatPackagePreReservationValidity(expiresAtIso, holdLabelRaw = "", no
         cleanHold && !cleanHold.toLowerCase().includes("23:59") && !cleanHold.toLowerCase().includes(expTime)
           ? ` (${cleanHold})`
           : "";
-      return `⏰ *Prazo da pré-reserva:* válida até *${datePart}${holdSuffix}*. Após esse prazo, a disponibilidade é liberada automaticamente.`;
+      return `⏰ *Prazo:* válida até *${datePart}${holdSuffix}* (após, a disponibilidade é liberada).`;
     }
   }
   if (cleanHold) {
-    return `⏰ *Prazo da pré-reserva:* *${cleanHold}*. Após esse prazo, a disponibilidade é liberada automaticamente.`;
+    return `⏰ *Prazo:* *${cleanHold}* (após, a disponibilidade é liberada).`;
   }
   return "";
 }
@@ -2053,11 +2053,11 @@ export async function dispatchPackagePreReservationCreated(db, packageIdOrRes, b
     const totalGuestsLabelPkg = `${totalGuestsPkg} ${totalGuestsPkg === 1 ? "pessoa" : "pessoas"}`;
 
     const summaryHeaderBlock = allSameDates
-      ? `📋 *Resumo da Cotação • ${summary.packageCode}*\n` +
-        `• *Entrada:* ${fmtIsoFullBr(firstCi)} (a partir das ${checkinTimePkg})\n` +
-        `• *Saída:* ${fmtIsoFullBr(firstCo)} (até às ${checkoutTimePkg}) • ${commonNights} ${commonNights === 1 ? "diária" : "diárias"}\n` +
+      ? `📋 *Cotação • ${summary.packageCode}*\n` +
+        `• *Entrada:* ${fmtIsoFullBr(firstCi)} (${checkinTimePkg})\n` +
+        `• *Saída:* ${fmtIsoFullBr(firstCo)} (${checkoutTimePkg}) • ${commonNights} ${commonNights === 1 ? "diária" : "diárias"}\n` +
         `• *Acomodação:* ${flatsCountLabelPkg} • ${totalGuestsLabelPkg} no total`
-      : `📋 *Resumo da Cotação • ${summary.packageCode}*\n` +
+      : `📋 *Cotação • ${summary.packageCode}*\n` +
         `• *Acomodação:* ${flatsCountLabelPkg} • ${totalGuestsLabelPkg} no total`;
 
     const detailedFlatsLines = activeSummaryItems
@@ -2100,15 +2100,23 @@ export async function dispatchPackagePreReservationCreated(db, packageIdOrRes, b
     const validitySection = avisoValidade ? `\n\n${avisoValidade}` : "";
     const queenFootnoteSection = anyQueenInPkg ? `\n\n${QUEEN_BED_FOOTNOTE}` : "";
 
+    const basicRulesBlockPkg =
+      `📌 *Regras Básicas*\n` +
+      `• Cancelamento grátis até 24h antes (14h); após, sem reembolso\n` +
+      `• 100% não fumante (incl. vapes) • Silêncio após 22h\n` +
+      `• Check-in Online obrigatório antes de retirar a chave (24h)\n` +
+      `• Sem pernoite de visitantes • 1 vaga rotativa grátis • Pets: cães até 10kg (R$ 40)`;
+
     msgText =
       `Olá, *${reqNameFirst}*! 👋\n\n` +
-      `Preparamos a cotação para a sua hospedagem na *${hotelName}* e já deixamos uma *pré-reserva* separada para você — basta concluir o pagamento para confirmar.\n\n` +
+      `Preparamos sua cotação na *${hotelName}* com uma *pré-reserva* separada — basta pagar para confirmar.\n\n` +
       `${summaryHeaderBlock}\n\n` +
       `🛏️ *Configuração dos Flats*\n` +
       `${detailedFlatsLines}\n\n` +
       `💰 *Valores do Pacote*\n` +
       `${finBlock}${validitySection}\n\n` +
-      `Para confirmar sua reserva, use os botões abaixo:${credNote}${queenFootnoteSection}`;
+      `${basicRulesBlockPkg}\n\n` +
+      `Para confirmar, use os botões abaixo:${credNote}${queenFootnoteSection}`;
   } else {
     const flatsLines = activeSummaryItems
       .map((it) => {
@@ -2427,6 +2435,19 @@ export async function dispatchPackagePreReservationCreated(db, packageIdOrRes, b
             </thead>
             <tbody>${htmlRows}</tbody>
           </table>
+          ${
+            isUnpaidPreReservaPkg
+              ? `<div style="background:#f8fafc;border:1px solid #e2e8f0;padding:12px 14px;border-radius:8px;margin:14px 0;font-size:13px;color:#334155;">
+                  <strong style="color:#0f172a;">Regras Básicas da Hospedagem:</strong>
+                  <ul style="margin:6px 0 0 18px;padding:0;line-height:1.55;">
+                    <li>Cancelamento grátis até 24h antes do check-in (14h); após, sem reembolso.</li>
+                    <li>Flats 100% não fumantes (incl. cigarros eletrônicos/vapes) e silêncio após 22h.</li>
+                    <li>Check-in Online obrigatório antes de retirar a chave na recepção 24h.</li>
+                    <li>Proibido pernoite de visitantes não cadastrados • 1 vaga rotativa gratuita • Pets: apenas cães até 10kg (taxa R$ 40/estadia).</li>
+                  </ul>
+                </div>`
+              : ""
+          }
           ${
             isUnpaidPreReservaPkg && anyQueenInPkg
               ? `<p style="font-size:12px;color:#64748b;font-style:italic;margin:6px 0 12px 0;">*A cama Queen pode ser composta por 2 camas de solteiro unidas, como é comum em hotéis.</p>`
