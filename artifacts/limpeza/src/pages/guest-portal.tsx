@@ -1480,10 +1480,20 @@ export default function GuestPortal() {
 
   const isCurrentGuestTitular = Number(currentGuest?.index || activeGuestIndex) === 1
 
+  const isCollectAtCheckin = Boolean((reservation as any)?.collectAtCheckin)
+
   const isPreReservaUnpaid = !isPaid && Boolean(
     reservation?.status === "pre_reserva" ||
     reservation?.status === "pendente" ||
     data?.preCheckinBlocked
+  )
+
+  const isConfirmedUnpaid = Boolean(
+    !isCancelled &&
+    !isExpiredPreReservation &&
+    !isPaid &&
+    !isFaturadoBoleto &&
+    !isPreReservaUnpaid
   )
 
   // Avaliação estritamente individual e coletiva da re-assinatura (apenas quando não é pré-reserva não paga, a estadia ainda está ativa e houve assinatura nesta reserva)
@@ -3053,6 +3063,11 @@ export default function GuestPortal() {
                     ✓ <span className="hidden sm:inline">{hideFinancialForGuest ? "Reserva Confirmada" : "Confirmada • Faturada"}</span>
                     <span className="sm:hidden">{hideFinancialForGuest ? "Confirmada" : "Faturada"}</span>
                   </Badge>
+                ) : isConfirmedUnpaid ? (
+                  <Badge variant="outline" className={hideFinancialForGuest ? "bg-emerald-50 text-emerald-800 border-emerald-200 text-[9.5px] sm:text-[10px] font-bold py-0.5 px-2 rounded-full shrink-0 whitespace-nowrap" : "bg-[#F4EFE7] text-[#0F3D4C] border-[#C5A059]/45 text-[9.5px] sm:text-[10px] font-bold py-0.5 px-2 rounded-full shrink-0 whitespace-nowrap"}>
+                    ✓ <span className="hidden sm:inline">{hideFinancialForGuest ? "Reserva Confirmada" : (isCollectAtCheckin ? "Confirmada • Pgto Check-in" : "Confirmada • Pgto Pendente")}</span>
+                    <span className="sm:hidden">Confirmada</span>
+                  </Badge>
                 ) : (
                   <Badge variant="outline" className="bg-amber-50 text-amber-900 border-amber-300 text-[9.5px] sm:text-[10px] font-bold py-0.5 px-2 rounded-full animate-pulse shrink-0 whitespace-nowrap">
                     ⏳ <span className="hidden sm:inline">{hideFinancialForGuest ? "Em Confirmação" : "Aguardando Pagamento"}</span>
@@ -4183,7 +4198,7 @@ export default function GuestPortal() {
                     Ver Dados do Check-in
                   </button>
                 </div>
-              ) : (!isPaid && (reservation.status === "pre_reserva" || reservation.status === "pendente" || data?.preCheckinBlocked)) ? (
+              ) : isPreReservaUnpaid ? (
                 <div className="space-y-2 mt-1">
                   <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-[11px] leading-snug">
                     <strong className="block font-bold text-amber-950 mb-0.5">🔒 Check-in Digital Aguardando Pagamento</strong>
@@ -4256,19 +4271,27 @@ export default function GuestPortal() {
 
           {/* Ações da Reserva (Modificação de Datas e Hóspedes) */}
           {(() => {
-            const directChannels = ["whatsapp", "site", "site_direto", "direto", "balcao"]
-            const isDirect = directChannels.includes((reservation.channel || "").toLowerCase())
+            const directChannels = ["whatsapp", "site", "site_direto", "site_proprio", "direta", "direto", "direct", "balcao"]
+            const channelRawLower = String(reservation.channel || "").trim().toLowerCase()
+            const isDirect = directChannels.includes(channelRawLower)
             const isCancelledLocal = reservation.status === "cancelada" || reservation.status === "CANCELLED"
             const canModify = isDirect && !isCancelledLocal && !hideFinancialForGuest
 
             if (!canModify) return null
+
+            const channelDisplayName =
+              ["whatsapp", "direta", "direto", "direct", "whats", "zapi"].includes(channelRawLower)
+                ? "WhatsApp"
+                : channelRawLower === "balcao"
+                  ? "Recepção / Balcão"
+                  : "Site CorpFlats"
 
             return (
               <div className="pt-3 border-t border-[#EFEAE2] flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
                 <div className="text-xs text-[#5B6673] flex items-center gap-2">
                   <Calendar className="w-4 h-4 text-[#0F3D4C] shrink-0" />
                   <span>
-                    Reserva confirmada via <strong className="text-[#091E26]">{reservation.channel === "whatsapp" ? "WhatsApp" : "Site CorpFlats"}</strong> • Precisa ajustar sua estadia?
+                    {isPreReservaUnpaid ? "Pré-reserva via" : "Reserva confirmada via"} <strong className="text-[#091E26]">{channelDisplayName}</strong> • Precisa ajustar sua estadia?
                   </span>
                 </div>
 
@@ -4368,34 +4391,69 @@ export default function GuestPortal() {
                 </div>
                 <div>
                   <span className="block text-[10px] font-bold uppercase tracking-[0.14em] text-[#8C6D32]">
-                    {hideFinancialForGuest ? "Status da Reserva" : "Confirmação Imediata"}
+                    {hideFinancialForGuest
+                      ? "Status da Reserva"
+                      : isConfirmedUnpaid
+                        ? (isCollectAtCheckin ? "Pagamento no Check-in" : "Reserva Confirmada • Pagamento Pendente")
+                        : "Confirmação Imediata"}
                   </span>
                   <h2 className="text-sm sm:text-base font-extrabold text-[#091E26]">
-                    {hideFinancialForGuest ? "Reserva Gerenciada pelo Solicitante" : "Concluir Pagamento da Reserva"}
+                    {hideFinancialForGuest
+                      ? (isConfirmedUnpaid ? "Reserva Confirmada" : "Reserva Gerenciada pelo Solicitante")
+                      : isConfirmedUnpaid
+                        ? (isCollectAtCheckin ? "Pagamento Previsto no Check-in" : "Concluir Pagamento da Estadia")
+                        : "Concluir Pagamento da Reserva"}
                   </h2>
                 </div>
               </div>
 
-              <span className="px-2.5 py-1 rounded-full bg-amber-50 text-amber-900 border border-amber-300 text-[10.5px] font-bold">
-                {hideFinancialForGuest ? "⏳ Em Confirmação" : "⏳ Aguardando Pagamento"}
+              <span className={`px-2.5 py-1 rounded-full border text-[10.5px] font-bold ${
+                isConfirmedUnpaid
+                  ? (hideFinancialForGuest
+                      ? "bg-emerald-50 text-emerald-800 border-emerald-200"
+                      : "bg-[#FAF7F2] text-[#0F3D4C] border-[#C5A059]/50")
+                  : "bg-amber-50 text-amber-900 border-amber-300"
+              }`}>
+                {hideFinancialForGuest
+                  ? (isConfirmedUnpaid ? "✓ Confirmada" : "⏳ Em Confirmação")
+                  : isConfirmedUnpaid
+                    ? (isCollectAtCheckin ? "✓ Confirmada • Check-in" : "✓ Confirmada • Saldo Pendente")
+                    : "⏳ Aguardando Pagamento"}
               </span>
             </div>
 
             {hideFinancialForGuest ? (
-              <div className="p-4 rounded-2xl border bg-amber-50 border-amber-200 text-amber-900 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs">
-                <div className="flex items-center gap-2.5">
-                  <Clock className="w-5 h-5 text-amber-600 shrink-0" />
-                  <div>
-                    <span className="font-bold block text-sm">Aguardando Confirmação</span>
-                    <span className="text-xs text-amber-800">
-                      {requesterName ? `Reserva gerenciada por ${requesterName}.` : "Reserva gerenciada pelo solicitante responsável."}
-                    </span>
+              isConfirmedUnpaid ? (
+                <div className="p-4 rounded-2xl border bg-emerald-50 border-emerald-200 text-emerald-900 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs">
+                  <div className="flex items-center gap-2.5">
+                    <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+                    <div>
+                      <span className="font-bold block text-sm">Reserva Confirmada</span>
+                      <span className="text-xs text-emerald-800">
+                        {requesterName ? `Reserva confirmada e gerenciada por ${requesterName}.` : "Reserva confirmada e gerenciada pelo solicitante responsável."}
+                      </span>
+                    </div>
                   </div>
+                  <Badge className="bg-emerald-600 text-white font-bold text-xs py-1 px-3 shrink-0">
+                    ✓ Confirmada
+                  </Badge>
                 </div>
-                <Badge className="bg-amber-600 text-white font-bold text-xs py-1 px-3 shrink-0">
-                  ⏳ Em Confirmação
-                </Badge>
-              </div>
+              ) : (
+                <div className="p-4 rounded-2xl border bg-amber-50 border-amber-200 text-amber-900 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs">
+                  <div className="flex items-center gap-2.5">
+                    <Clock className="w-5 h-5 text-amber-600 shrink-0" />
+                    <div>
+                      <span className="font-bold block text-sm">Aguardando Confirmação</span>
+                      <span className="text-xs text-amber-800">
+                        {requesterName ? `Reserva gerenciada por ${requesterName}.` : "Reserva gerenciada pelo solicitante responsável."}
+                      </span>
+                    </div>
+                  </div>
+                  <Badge className="bg-amber-600 text-white font-bold text-xs py-1 px-3 shrink-0">
+                    ⏳ Em Confirmação
+                  </Badge>
+                </div>
+              )
             ) : (
               <>
                 <div className={`grid grid-cols-1 ${paidAmount > 0 ? "sm:grid-cols-3" : "sm:grid-cols-2"} gap-2.5 text-xs`}>
@@ -4760,7 +4818,7 @@ export default function GuestPortal() {
                 </div>
               </div>
 
-              {Boolean(accessCode && (isPaid || isB2b || isFaturadoBoleto) && ((data.isCheckinToday && (isPastOrExact14h || isFlatReadyEffective)) || reservation.status === "in_house" || reservation.status === "checkin")) && (
+              {Boolean(accessCode && !isCancelled && !isExpiredPreReservation && (isPaid || isB2b || isFaturadoBoleto || !isPreReservaUnpaid) && ((data.isCheckinToday && (isPastOrExact14h || isFlatReadyEffective)) || reservation.status === "in_house" || reservation.status === "checkin")) && (
                 <div className="p-2.5 px-3 bg-white rounded-xl border border-[#E7E0D5] flex flex-wrap items-center justify-between gap-3 shadow-2xs shrink-0">
                   <div>
                     <span className="text-[9.5px] text-[#8C6D32] uppercase font-bold tracking-wider block">
@@ -6385,7 +6443,7 @@ export default function GuestPortal() {
                           </div>
 
                           <div className="flex flex-wrap items-center gap-2 shrink-0 w-full sm:w-auto">
-                            {["whatsapp", "site", "site_direto", "direto", "balcao"].includes((reservation.channel || "").toLowerCase()) && (
+                            {["whatsapp", "site", "site_direto", "site_proprio", "direta", "direto", "direct", "balcao"].includes((reservation.channel || "").toLowerCase()) && (
                               <Button
                                 type="button"
                                 variant="outline"

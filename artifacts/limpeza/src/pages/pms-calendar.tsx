@@ -47,7 +47,7 @@ function normalizeCalendarChannel(raw?: string | null): string {
   const lower = String(raw || "").trim().toLowerCase()
   if (!lower) return "whatsapp"
   if (lower === "site" || lower === "site_direto" || lower === "site_proprio" || lower === "website" || lower === "motor") return "site"
-  if (lower === "direta" || lower === "direct" || lower === "whats" || lower === "zapi") return "whatsapp"
+  if (lower === "direta" || lower === "direto" || lower === "direct" || lower === "whats" || lower === "zapi") return "whatsapp"
   return lower
 }
 
@@ -13274,8 +13274,9 @@ export default function PmsCalendar(props?: {
   const handleSelectConfirmada = () => {
     setFormStatus("confirmada")
     const pmLower = String(formPaymentMethod || "").toLowerCase()
-    const isFaturadoMode = Boolean(
+    const isDeferredPayMode = Boolean(
       formIsFaturadoBoleto ||
+      formCollectAtCheckin ||
       formChannel === "b2b" ||
       pmLower === "boleto_faturado" ||
       pmLower === "faturado_boleto" ||
@@ -13283,7 +13284,7 @@ export default function PmsCalendar(props?: {
       pmLower === "faturado_pj" ||
       pmLower === "faturado_b2b"
     )
-    if (isFaturadoMode) {
+    if (isDeferredPayMode) {
       return
     }
     const curPaid = formPayments.reduce((acc, p) => acc + (Number(p.amount) || 0), 0)
@@ -19343,8 +19344,8 @@ export default function PmsCalendar(props?: {
                           <SelectValue placeholder="Canal" />
                         </SelectTrigger>
                         <SelectContent>
-                          <SelectItem value="site">🟠 Site Próprio / Motor de Reservas</SelectItem>
                           <SelectItem value="whatsapp">🟢 WhatsApp / Reserva Direta</SelectItem>
+                          <SelectItem value="site">🟠 Site Próprio / Motor de Reservas</SelectItem>
                           <SelectItem value="booking">🔵 Booking.com</SelectItem>
                           <SelectItem value="airbnb">🔴 Airbnb</SelectItem>
                           <SelectItem value="b2b">🟣 B2B Reservas / Agência Corporativa</SelectItem>

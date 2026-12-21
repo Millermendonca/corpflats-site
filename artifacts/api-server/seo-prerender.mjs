@@ -75,7 +75,7 @@ export const PUBLIC_LEGAL_PAGES_CATALOG = {
 };
 
 export const DEFAULT_GBP_RATING_VALUE = 4.9;
-export const DEFAULT_GBP_REVIEW_COUNT = 60;
+export const DEFAULT_GBP_REVIEW_COUNT = 62;
 export const DEFAULT_GBP_REVIEWS_URL =
   "https://www.google.com/travel/hotels/entity/CgoIgMi68P6vqvwQEAE/reviews?hl=pt-BR";
 
@@ -227,6 +227,20 @@ const DEFAULT_FALLBACK_TESTIMONIALS = [
     city: "Avaliação 5★ no Google",
     rating: 5,
     comment: "Excelente (Translated by Google) Excellent",
+  },
+  {
+    id: 21,
+    name: "Elielton",
+    city: "Avaliação 5★ no Google",
+    rating: 5,
+    comment: "Tudo conforme oferecido Serviço de excelência e quarta de alta qualidade (Translated by Google) Everything as promised. Excellent service and high-quality fourth floor.",
+  },
+  {
+    id: 22,
+    name: "Raymundo Mário",
+    city: "Avaliação 5★ no Google",
+    rating: 5,
+    comment: "Boa como sempre Exeto o fato de não ter no app a opção para camas Solteiro ou casal Estava a trabalho com um colega ele teve q dormir no sofá (Translated by Google) Good as always Except for the fact that the app doesn't have the option for beds Single or double I was working with a colleague and he had to sleep on the sofa.",
   },
 ];
 

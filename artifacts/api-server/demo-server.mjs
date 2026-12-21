@@ -6318,10 +6318,10 @@ const DEFAULT_SITE_CONFIG = {
   ],
   gbpPlaceId: DEFAULT_CORPFLATS_PLACE_ID,
   gbpRatingValue: 4.9,
-  gbpReviewCount: 60,
+  gbpReviewCount: 62,
   gbpReviewsUrl: "https://www.google.com/travel/hotels/entity/CgoIgMi68P6vqvwQEAE/reviews?hl=pt-BR",
-  gbpLastSyncedAt: "2026-12-14T04:30:27.106Z",
-  gbpSyncVersion: "2026-12-14-60-20",
+  gbpLastSyncedAt: "2026-12-21T04:30:39.080Z",
+  gbpSyncVersion: "2026-12-21-62-22",
   testimonials: [
     {
       id: 1,
@@ -6481,6 +6481,22 @@ const DEFAULT_SITE_CONFIG = {
       city: "Avaliação 5★ no Google",
       rating: 5,
       comment: "Excelente (Translated by Google) Excellent",
+      avatar: ""
+    },
+    {
+      id: 21,
+      name: "Elielton",
+      city: "Avaliação 5★ no Google",
+      rating: 5,
+      comment: "Tudo conforme oferecido Serviço de excelência e quarta de alta qualidade (Translated by Google) Everything as promised. Excellent service and high-quality fourth floor.",
+      avatar: ""
+    },
+    {
+      id: 22,
+      name: "Raymundo Mário",
+      city: "Avaliação 5★ no Google",
+      rating: 5,
+      comment: "Boa como sempre Exeto o fato de não ter no app a opção para camas Solteiro ou casal Estava a trabalho com um colega ele teve q dormir no sofá (Translated by Google) Good as always Except for the fact that the app doesn't have the option for beds Single or double I was working with a colleague and he had to sleep on the sofa.",
       avatar: ""
     }
   ],
@@ -66946,8 +66962,26 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
     saveDatabase();
   }
 
-  // Reservas B2B, Boleto Faturado a prazo e reservas já confirmadas com extensão parcial liberam check-in digital e senha da porta normalmente
-  const isPortalUnlocked = Boolean(!isCancelledRes && !isExpiredPreRes && (isPaid || isB2b || isFaturadoPortal || (hasPartialPendingBalance && !isUnpaidPre)));
+  // Reservas B2B, Boleto Faturado a prazo, reservas explicitamente confirmadas (mesmo com pagamento no check-in/pendente)
+  // e reservas já confirmadas com extensão parcial liberam check-in digital, Modo Não Perturbe e senha da porta normalmente
+  const resStatusLowerPortal = String(r.status || "").toLowerCase().trim();
+  const isCollectAtCheckinPortal = Boolean(
+    r.collectAtCheckin === true || String(r.paymentCollect || "").toLowerCase().trim() === "property"
+  );
+  const isExplicitlyConfirmedPortal = Boolean(
+    !isCancelledRes &&
+    !isExpiredPreRes &&
+    !isPreReservationBlocked(r) &&
+    (
+      isCollectAtCheckinPortal ||
+      ["confirmada", "confirmed", "in_house", "hospedado", "checkin", "checked_in", "completed", "checked_out"].includes(resStatusLowerPortal)
+    )
+  );
+  const isPortalUnlocked = Boolean(
+    !isCancelledRes &&
+    !isExpiredPreRes &&
+    (isPaid || isB2b || isFaturadoPortal || isExplicitlyConfirmedPortal || (hasPartialPendingBalance && !isUnpaidPre))
+  );
   canDoEarlyCheckin = Boolean(isPortalUnlocked && !isPreReservationBlocked(r) && isCheckinToday && isFlatReadyForCheckin && isSofiaEarlyTimeAllowed);
 
   const isPkgCodeAccess = isPackageCode(code);
@@ -67352,7 +67386,7 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
       guestCount: r.guestCount || r.adults || 1,
       ...resolveReservationBedConfig(r),
       guests: r.guests || [],
-      channel: r.channel || "site",
+      channel: r.channel || "whatsapp",
       dailyRate: hideFinancialForGuest ? 0 : (Number(r.dailyRate) || 0),
       dailyRates: hideFinancialForGuest
         ? []
@@ -67382,8 +67416,9 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
       pixDiscountPercent: hideFinancialForGuest ? 0 : (portalEffectiveHasPixDiscount ? (portalEffectiveIsStandardMarkup ? portalCardPricing.cardMarkupPercent : portalCardPricing.effectivePixDiscountPct) : 0),
       isPaid: isB2b ? true : portalEffectiveIsPaid,
       isFaturadoBoleto: isFaturadoPortal,
+      collectAtCheckin: isCollectAtCheckinPortal,
       paymentStatus: hideFinancialForGuest
-        ? (portalEffectiveIsPaid || isFaturadoPortal ? "confirmada" : "pendente")
+        ? (portalEffectiveIsPaid || isFaturadoPortal || isExplicitlyConfirmedPortal ? "confirmada" : "pendente")
         : (portalEffectiveIsPaid ? "pago_total" : (isFaturadoPortal ? "pendente" : (r.paymentStatus || "pendente"))),
       paymentMethod: hideFinancialForGuest
         ? null
@@ -71888,7 +71923,7 @@ app.post("/api/pms/guest-portal/:code/cancel", async (req, res) => {
   if (["completed", "checked_out", "checkout", "in_house", "checkin", "no_show"].includes(cancelStLower) || r.checkoutDone) {
     return res.status(400).json({ error: "Não é possível cancelar pelo autoatendimento uma reserva com check-in já realizado ou estadia encerrada." });
   }
-  const directCancelChannels = ["whatsapp", "site", "site_direto", "direto", "balcao", ""];
+  const directCancelChannels = ["whatsapp", "site", "site_direto", "site_proprio", "direta", "direto", "direct", "balcao", ""];
   const cancelChannelLower = String(r.channel || "").toLowerCase().trim();
   if (!directCancelChannels.includes(cancelChannelLower)) {
     return res.status(403).json({
@@ -72862,7 +72897,7 @@ app.post("/api/pms/guest-portal/:code/modify-preview", (req, res) => {
     });
   }
 
-  const directChannels = ["whatsapp", "site", "site_direto", "direto", "balcao"];
+  const directChannels = ["whatsapp", "site", "site_direto", "site_proprio", "direta", "direto", "direct", "balcao"];
   const channel = (r.channel || "").toLowerCase();
   if (!directChannels.includes(channel)) {
     return res.status(403).json({
@@ -73176,7 +73211,7 @@ app.post("/api/pms/guest-portal/:code/modify-checkout", async (req, res) => {
       return res.status(400).json({ error: "Esta reserva está cancelada e não pode ser modificada." });
     }
 
-    const directChannels = ["whatsapp", "site", "site_direto", "direto", "balcao"];
+    const directChannels = ["whatsapp", "site", "site_direto", "site_proprio", "direta", "direto", "direct", "balcao"];
     const channel = (r.channel || "").toLowerCase();
     if (!directChannels.includes(channel)) {
       return res.status(403).json({
@@ -73898,7 +73933,7 @@ app.post("/api/pms/guest-portal/:code/modify", async (req, res) => {
     return res.status(400).json({ error: "Esta reserva está cancelada e não pode ser modificada." });
   }
 
-  const directChannels = ["whatsapp", "site", "site_direto", "direto", "balcao"];
+  const directChannels = ["whatsapp", "site", "site_direto", "site_proprio", "direta", "direto", "direct", "balcao"];
   const channel = (r.channel || "").toLowerCase();
   if (!directChannels.includes(channel)) {
     return res.status(403).json({
@@ -133161,17 +133196,36 @@ function getReservationActualCheckoutDateBr(r) {
 
 function isReservationCheckoutToday(r, todayStr) {
   if (!r || !todayStr) return false;
-  if (r.checkoutDate === todayStr || r.earlyCheckoutDate === todayStr) return true;
-  return getReservationActualCheckoutDateBr(r) === todayStr;
+  const coutDate = String(r.checkoutDate || "").trim().slice(0, 10);
+  if (coutDate === todayStr) return true;
+  const isClosedCheckout = Boolean(
+    r.checkoutDone ||
+    r.earlyCheckout ||
+    r.status === "completed" ||
+    r.status === "checked_out"
+  );
+  const earlyCoutDate = String(r.earlyCheckoutDate || "").trim().slice(0, 10);
+  if (earlyCoutDate === todayStr && isClosedCheckout) return true;
+  const actualDateBr = getReservationActualCheckoutDateBr(r);
+  return Boolean(actualDateBr === todayStr && (isClosedCheckout || (coutDate && actualDateBr >= coutDate)));
 }
 
 function resolveCanonicalReservationFlatNumber(r, canonicalFlatsOverride = null) {
   if (!r) return "";
-  if (r.flatNumber) return String(r.flatNumber).trim();
   const canonicalFlats =
     canonicalFlatsOverride || (typeof getCanonicalFlats === "function" ? getCanonicalFlats(db) : DEFAULT_FLATS);
+  const rawFlatNum = String(r.flatNumber || "").trim();
+  const cleanedFlatNum = rawFlatNum.replace(/^(?:flat|apto?|apartamento|uh)\s*#?\s*/i, "").trim();
+  if (cleanedFlatNum) {
+    if (!Array.isArray(canonicalFlats) || canonicalFlats.length === 0) return cleanedFlatNum;
+    const exactCanonical = canonicalFlats.find(
+      fl => String(fl.number || fl.flatNumber || "").trim() === cleanedFlatNum
+    );
+    if (exactCanonical) return String(exactCanonical.number || exactCanonical.flatNumber).trim();
+  }
   const matchedFlat = (canonicalFlats || []).find(fl => Number(fl.id) === Number(r.flatId));
-  return matchedFlat ? String(matchedFlat.number).trim() : String(r.flatId || "").trim();
+  if (matchedFlat) return String(matchedFlat.number || matchedFlat.flatNumber).trim();
+  return cleanedFlatNum || String(r.flatId || "").trim();
 }
 
 function isValidMinibarReservationStatus(r) {
@@ -133182,11 +133236,40 @@ function isValidMinibarReservationStatus(r) {
     st === "cancelado" ||
     st === "cancelled" ||
     st === "no_show" ||
-    st === "pre_reserva" ||
-    st === "pendente" ||
     st === "expirada"
   ) {
     return false;
+  }
+  if (st === "pre_reserva" || st === "pendente" || st === "pending_payment") {
+    const chan = String(r.channel || "").toLowerCase();
+    const isOtaOrB2b =
+      chan.includes("booking") ||
+      chan.includes("airbnb") ||
+      chan === "b2b" ||
+      chan.includes("b2b") ||
+      Boolean(r.b2bReservationNumber);
+    const isFaturadoOrCollect =
+      (typeof isFaturadoBoletoReservation === "function" && isFaturadoBoletoReservation(r)) ||
+      r.collectAtCheckin === true ||
+      String(r.paymentCollect || "").toLowerCase().trim() === "property";
+    const hasPaidEvidence =
+      (typeof hasRealPaymentEvidence === "function" && hasRealPaymentEvidence(r)) ||
+      Number(r.paidAmount || 0) > 0.01 ||
+      String(r.paymentStatus || "").toLowerCase().trim() === "pago_total" ||
+      String(r.paymentStatus || "").toLowerCase().trim() === "pago";
+    const hasPhysicalOrDigitalCheckin = Boolean(
+      r.actualCheckinAt ||
+      r.actualCheckinTime ||
+      r.checkedInAt ||
+      r.guestSelfCheckin ||
+      r.guestArrived ||
+      r.arrivedAt ||
+      r.fnhrCompleted ||
+      r.preCheckinCompleted ||
+      (Array.isArray(r.guests) &&
+        r.guests.some(g => g && (g.hasCompletedCheckin || g.entryAuthorized || g.checkinCompletedAt)))
+    );
+    return isOtaOrB2b || isFaturadoOrCollect || hasPaidEvidence || hasPhysicalOrDigitalCheckin;
   }
   return true;
 }
@@ -134143,18 +134226,24 @@ function findActiveOrRecentReservationForFlat(flatNumber, options = {}) {
 
   // 1. Hóspede em trânsito (entrou ANTES de hoje e sai DEPOIS de hoje, sem saída antecipada concluída)
   const inHouseStayover = validReservations.find(r => {
-    if (!(r.checkinDate < todayStr && r.checkoutDate > todayStr)) return false;
+    const cinDate = String(r.checkinDate || "").trim().slice(0, 10);
+    const coutDate = String(r.checkoutDate || "").trim().slice(0, 10);
+    if (!(cinDate && coutDate && cinDate < todayStr && coutDate > todayStr)) return false;
     if (isReservationCheckoutToday(r, todayStr)) return false;
-    if (r.earlyCheckoutDate && r.earlyCheckoutDate < todayStr) return false;
+    const isClosedCheckout = Boolean(
+      r.checkoutDone || r.earlyCheckout || r.status === "completed" || r.status === "checked_out"
+    );
+    const earlyCoutDate = String(r.earlyCheckoutDate || "").trim().slice(0, 10);
+    if (earlyCoutDate && earlyCoutDate < todayStr && isClosedCheckout) return false;
     const actualDateBr = getReservationActualCheckoutDateBr(r);
-    if (actualDateBr && actualDateBr < todayStr) return false;
+    if (actualDateBr && actualDateBr < todayStr && (isClosedCheckout || actualDateBr >= coutDate)) return false;
     return true;
   });
   if (inHouseStayover) return inHouseStayover;
 
   const checkoutToday = validReservations.find(r => isReservationCheckoutToday(r, todayStr));
   const checkinToday = validReservations.find(
-    r => r.checkinDate === todayStr && !isReservationCheckoutToday(r, todayStr)
+    r => String(r.checkinDate || "").trim().slice(0, 10) === todayStr && !isReservationCheckoutToday(r, todayStr)
   );
 
   // 2. No painel de reposição (forRestockerStatus):
@@ -146117,16 +146206,22 @@ app.get(["/api/minibar/inspections/flats-status", "/api/anserve/flats-status"], 
         : [];
 
       const inHouseStayover = validFlatReservations.find(r => {
-        if (!(r.checkinDate < todayStr && r.checkoutDate > todayStr)) return false;
+        const cinDate = String(r.checkinDate || "").trim().slice(0, 10);
+        const coutDate = String(r.checkoutDate || "").trim().slice(0, 10);
+        if (!(cinDate && coutDate && cinDate < todayStr && coutDate > todayStr)) return false;
         if (isReservationCheckoutToday(r, todayStr)) return false;
-        if (r.earlyCheckoutDate && r.earlyCheckoutDate < todayStr) return false;
+        const isClosedCheckout = Boolean(
+          r.checkoutDone || r.earlyCheckout || r.status === "completed" || r.status === "checked_out"
+        );
+        const earlyCoutDate = String(r.earlyCheckoutDate || "").trim().slice(0, 10);
+        if (earlyCoutDate && earlyCoutDate < todayStr && isClosedCheckout) return false;
         const actualDateBr = getReservationActualCheckoutDateBr(r);
-        if (actualDateBr && actualDateBr < todayStr) return false;
+        if (actualDateBr && actualDateBr < todayStr && (isClosedCheckout || actualDateBr >= coutDate)) return false;
         return true;
       });
       const checkoutTodayRes = validFlatReservations.find(r => isReservationCheckoutToday(r, todayStr));
       const checkinTodayRes = validFlatReservations.find(
-        r => r.checkinDate === todayStr && !isReservationCheckoutToday(r, todayStr)
+        r => String(r.checkinDate || "").trim().slice(0, 10) === todayStr && !isReservationCheckoutToday(r, todayStr)
       );
 
       const doneSummaryEntry = Array.isArray(checkoutSummary?.doneCheckouts)
