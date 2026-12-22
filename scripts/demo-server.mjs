@@ -83270,12 +83270,8 @@ async function runCheckoutAutoBillingAndNfse(reservation, options = {}) {
       const refLabel = isMultiFlatPkg ? `Pacote ${pkgCode}` : (primaryRes.code || `#${primaryRes.id}`);
 
       const docPromptText = expectedDocKind === "CNPJ"
-        ? `Olá, *${firstName}*! 🧾\n\n` +
-          `Confirmamos o check-out da hospedagem no *Flat ${flatsLabel}* (${refLabel}) e a sua *Nota Fiscal (NFS-e)* está configurada para emissão automática em nome da *empresa/agência*.\n\n` +
-          `Porém, não localizamos um *CNPJ* válido no cadastro. Por favor, responda esta mensagem com o número do *CNPJ* (ou me avise caso prefira emitir em um *CPF*) que eu já atualizo o cadastro, emito a nota e envio o PDF oficial por aqui na hora! ✨`
-        : `Olá, *${firstName}*! 🧾\n\n` +
-          `Confirmamos o seu check-out no *Flat ${flatsLabel}* (${refLabel}) e a sua *Nota Fiscal (NFS-e)* está configurada para emissão automática.\n\n` +
-          `Porém, não localizamos um *CPF* válido no seu cadastro. Por favor, responda esta mensagem com o seu *CPF* (ou *CNPJ*, caso prefira emitir em nome de empresa) que eu já incluo no cadastro, emito a nota e envio o PDF oficial por aqui na hora! ✨`;
+        ? `Olá, *${firstName}*! 🧾 Para emitir a Nota Fiscal do *Flat ${flatsLabel}* (${refLabel}) em nome da empresa, responda com o *CNPJ* (ou informe um *CPF*, se preferir).`
+        : `Olá, *${firstName}*! 🧾 Para emitir a Nota Fiscal do *Flat ${flatsLabel}* (${refLabel}), responda com o seu *CPF* (ou *CNPJ*, se preferir em nome de empresa).`;
 
       let promptSent = false;
       const shouldDeferCheckoutWa = Boolean(
@@ -83521,15 +83517,46 @@ async function runCheckoutAutoBillingAndNfse(reservation, options = {}) {
       result.autoInvoiceNumber = nfseOut.numeroNfse;
       result.autoInvoicePdf = nfseOut.pdfUrl || nfseOut.danfseUrl;
       result.invoice = nfseOut.invoice;
+      result.whatsappSent = Boolean(nfseOut.whatsappSent);
 
       if (shouldDeferNfseWaAfterCheckout && typeof dispatchNfseInvoiceWhatsApp === "function") {
         const invToDispatchLater = nfseOut.invoice;
-        const tmrNfse = setTimeout(() => {
-          dispatchNfseInvoiceWhatsApp(invToDispatchLater, {
-            sendZapi: true,
-            channelId: "guest_schedule",
-            bypassTestMode: true
-          }).catch(err => console.warn("[Checkout Auto-NFS-e Deferred WhatsApp]", err?.message));
+        const deferredTargets = Array.isArray(autoDeliveryPlan.whatsappTargets) && autoDeliveryPlan.whatsappTargets.length > 0
+          ? autoDeliveryPlan.whatsappTargets
+          : undefined;
+        const deferredPhone = !deferredTargets ? (safeWhatsappTargetPhone || undefined) : undefined;
+        const deferredResRef = primaryRes;
+        const deferredRefLabel = isMultiFlatPkg ? `Pacote ${pkgCode}` : (primaryRes.code || primaryRes.id);
+        const deferredFlatLabel = payloadFlatNumber;
+        const deferredTomador = tomadorNome;
+        const tmrNfse = setTimeout(async () => {
+          try {
+            const waOut = await dispatchNfseInvoiceWhatsApp(invToDispatchLater, {
+              sendZapi: true,
+              phone: deferredPhone,
+              phones: deferredTargets,
+              channelId: "guest_schedule",
+              bypassTestMode: true
+            });
+            try { saveDatabase("checkout_auto_nfse_deferred_wa"); } catch (_) {}
+            if (!waOut?.sent && !waOut?.pdfSent && autoDeliveryPlan.whatsappTargets.length > 0) {
+              const failReason = waOut?.error || "Falha no envio automático diferido no WhatsApp";
+              sendCheckoutAutoNfseManagerAlert(deferredResRef, {
+                alertKey: `nfse_wa_failed_${invToDispatchLater.numeroNfse}`,
+                title: `⚠️ NFS-e Nº ${invToDispatchLater.numeroNfse} Emitida, mas WhatsApp NÃO Enviado`,
+                message: `${deferredRefLabel} (${deferredTomador}): ${failReason}`,
+                whatsappText:
+                  `⚠️ *Alerta Fiscal: NFS-e Emitida sem Entrega no WhatsApp*\n\n` +
+                  `• *NFS-e:* Nº ${invToDispatchLater.numeroNfse}\n` +
+                  `• *Reserva:* ${deferredRefLabel} (Flat ${deferredFlatLabel})\n` +
+                  `• *Tomador:* ${deferredTomador}\n` +
+                  `• *Motivo WhatsApp:* ${failReason}\n\n` +
+                  `Verifique o canal em /zapi ou reenvie pelo modal em /notas.`
+              }).catch(() => {});
+            }
+          } catch (err) {
+            console.warn("[Checkout Auto-NFS-e Deferred WhatsApp]", err?.message);
+          }
         }, 120 * 1000);
         if (tmrNfse && typeof tmrNfse.unref === "function") tmrNfse.unref();
       }
@@ -95875,8 +95902,14 @@ function getFiscalData() {
       if (inv.discriminacao && String(inv.discriminacao).includes("Conselheiro Otaviano, 509")) {
         inv.discriminacao = String(inv.discriminacao).replace(/Conselheiro Otaviano,\s*509/gi, "Conselheiro Otaviano, 209");
       }
+      if (inv.discriminacao && /Soho\s+Resindence\s+Service/i.test(String(inv.discriminacao))) {
+        inv.discriminacao = String(inv.discriminacao).replace(/Soho\s+Resindence\s+Service/gi, "Soho Residence Service");
+      }
       if (inv.descricaoServico && String(inv.descricaoServico).includes("Conselheiro Otaviano, 509")) {
         inv.descricaoServico = String(inv.descricaoServico).replace(/Conselheiro Otaviano,\s*509/gi, "Conselheiro Otaviano, 209");
+      }
+      if (inv.descricaoServico && /Soho\s+Resindence\s+Service/i.test(String(inv.descricaoServico))) {
+        inv.descricaoServico = String(inv.descricaoServico).replace(/Soho\s+Resindence\s+Service/gi, "Soho Residence Service");
       }
       if (inv.chaveAcesso && String(inv.linkPrefeitura || "").includes("/consultapublica/danfse?chave=")) {
         inv.linkPrefeitura = `https://www.nfse.gov.br/ConsultaPublica?tpc=1&chave=${inv.chaveAcesso}`;
@@ -95908,23 +95941,95 @@ function getFiscalData() {
     }
   }
 
-  // Limpa automaticamente da fila de contingência qualquer item que já tenha NFS-e autorizada
+  // Limpa automaticamente da fila de contingência apenas itens que já tenham NFS-e autorizada para a MESMA reserva (ou nota avulsa recente)
   if (process.env.NODE_ENV !== "test" && Array.isArray(db.invoices) && Array.isArray(db.nfseRetryQueue) && db.nfseRetryQueue.length > 0) {
-    const authorizedDocs = new Set(
-      db.invoices
-        .filter(i => i.status === "autorizada")
-        .map(i => `${onlyDigits(i.tomadorCpfCnpj)}_${Number(i.valorServico || 0).toFixed(2)}`)
-    );
+    const authorizedInvoices = db.invoices.filter(i => i && String(i.status || "").toLowerCase() === "autorizada");
     const beforeLen = db.nfseRetryQueue.length;
-    db.nfseRetryQueue = db.nfseRetryQueue.filter(q => {
-      const p = q?.payload || {};
-      const key = `${onlyDigits(p.tomadorCpfCnpj || q.tomadorCpfCnpj || "")}_${Number(p.valorServico || q.valorServico || 0).toFixed(2)}`;
-      return !authorizedDocs.has(key);
-    });
+    db.nfseRetryQueue = db.nfseRetryQueue.filter(q =>
+      !authorizedInvoices.some(inv => doesAuthorizedInvoiceCoverRetryItem(inv, q))
+    );
     if (db.nfseRetryQueue.length !== beforeLen) {
       try { saveDatabase(); } catch (_) {}
     }
   }
+}
+
+function extractRetryReservationKeys(obj = {}) {
+  const p = obj?.payload && typeof obj.payload === "object" ? obj.payload : (obj || {});
+  const ids = new Set();
+  const codes = new Set();
+  if (p.reservationId != null && !isNaN(Number(p.reservationId)) && Number(p.reservationId) > 0) {
+    ids.add(Number(p.reservationId));
+  }
+  if (Array.isArray(p.reservationIds)) {
+    for (const rid of p.reservationIds) {
+      if (rid != null && !isNaN(Number(rid)) && Number(rid) > 0) ids.add(Number(rid));
+    }
+  }
+  if (p.reservationCode && String(p.reservationCode).trim()) {
+    codes.add(String(p.reservationCode).trim().toUpperCase());
+  }
+  if (Array.isArray(p.reservationCodes)) {
+    for (const rc of p.reservationCodes) {
+      if (rc && String(rc).trim()) codes.add(String(rc).trim().toUpperCase());
+    }
+  }
+  return { ids, codes, hasReservation: ids.size > 0 || codes.size > 0 };
+}
+
+function doesAuthorizedInvoiceCoverRetryItem(inv, retryItemOrPayload) {
+  if (!inv || !retryItemOrPayload) return false;
+  if (String(inv.status || "").toLowerCase() !== "autorizada") return false;
+  const invKeys = extractRetryReservationKeys(inv);
+  const qKeys = extractRetryReservationKeys(retryItemOrPayload);
+
+  if (qKeys.hasReservation || invKeys.hasReservation) {
+    if (!qKeys.hasReservation || !invKeys.hasReservation) return false;
+    for (const id of qKeys.ids) {
+      if (invKeys.ids.has(id)) return true;
+    }
+    for (const code of qKeys.codes) {
+      if (invKeys.codes.has(code)) return true;
+    }
+    return false;
+  }
+
+  const p = retryItemOrPayload?.payload || retryItemOrPayload;
+  const invDoc = onlyDigits(inv.tomadorCpfCnpj || "");
+  const qDoc = onlyDigits(p.tomadorCpfCnpj || retryItemOrPayload.tomadorCpfCnpj || "");
+  if (!invDoc || !qDoc || invDoc !== qDoc) return false;
+  const invVal = Number(inv.valorServico || 0);
+  const qVal = Number(p.valorServico || retryItemOrPayload.valorServico || 0);
+  if (Math.abs(invVal - qVal) > 0.01) return false;
+  const qCreatedMs = retryItemOrPayload.createdAt ? new Date(retryItemOrPayload.createdAt).getTime() : 0;
+  const invCreatedMs = (inv.dataEmissao || inv.createdAt) ? new Date(inv.dataEmissao || inv.createdAt).getTime() : 0;
+  if (qCreatedMs && invCreatedMs && invCreatedMs < qCreatedMs - 24 * 3600 * 1000) {
+    return false;
+  }
+  return true;
+}
+
+function doesRetryItemMatchPayload(existingItem, payload) {
+  if (!existingItem || !payload) return false;
+  const exKeys = extractRetryReservationKeys(existingItem);
+  const payKeys = extractRetryReservationKeys(payload);
+  if (payKeys.hasReservation || exKeys.hasReservation) {
+    if (!payKeys.hasReservation || !exKeys.hasReservation) return false;
+    for (const id of payKeys.ids) {
+      if (exKeys.ids.has(id)) return true;
+    }
+    for (const code of payKeys.codes) {
+      if (exKeys.codes.has(code)) return true;
+    }
+    return false;
+  }
+  const cleanDoc = onlyDigits(payload.tomadorCpfCnpj || "");
+  const valor = Number(payload.valorServico || 0);
+  return Boolean(
+    cleanDoc &&
+    onlyDigits(existingItem.payload?.tomadorCpfCnpj || "") === cleanDoc &&
+    Math.abs(Number(existingItem.payload?.valorServico || 0) - valor) <= 0.01
+  );
 }
 
 // ── Endpoints Padrão Nacional NFS-e ─────────────────────────────────────────
@@ -96088,6 +96193,10 @@ function ensureNormalizedFiscalSettings(targetDb = db) {
   }
   if (fsCfg.descriptionTemplate && fsCfg.descriptionTemplate.includes("Conselheiro Otaviano, 509")) {
     fsCfg.descriptionTemplate = fsCfg.descriptionTemplate.replace(/Conselheiro Otaviano,\s*509/gi, "Conselheiro Otaviano, 209");
+    dirty = true;
+  }
+  if (fsCfg.descriptionTemplate && /Soho\s+Resindence\s+Service/i.test(fsCfg.descriptionTemplate)) {
+    fsCfg.descriptionTemplate = fsCfg.descriptionTemplate.replace(/Soho\s+Resindence\s+Service/gi, "Soho Residence Service");
     dirty = true;
   }
   if (dirty && process.env.NODE_ENV !== "test") {
@@ -98501,13 +98610,9 @@ export async function executeNfseEmissionInternal(payload) {
       });
     }
 
-    // Se havia item na fila de retentativa fiscal para esta reserva/documento, remove
+    // Se havia item na fila de retentativa fiscal para esta mesma reserva (ou nota avulsa recente), remove
     if (Array.isArray(db.nfseRetryQueue)) {
-      db.nfseRetryQueue = db.nfseRetryQueue.filter(q =>
-        !(payload.reservationCode && q.payload?.reservationCode === payload.reservationCode) &&
-        !(payload.reservationId && Number(q.payload?.reservationId) === Number(payload.reservationId)) &&
-        !(onlyDigits(q.payload?.tomadorCpfCnpj) === cleanDoc && Number(q.payload?.valorServico) === valor)
-      );
+      db.nfseRetryQueue = db.nfseRetryQueue.filter(q => !doesAuthorizedInvoiceCoverRetryItem(newInvoice, q));
     }
 
     logAuditEvent({
@@ -100553,15 +100658,13 @@ function enqueueNfseRetry(payload, errorMessage, engine = "padrao_nacional") {
     ? rawRetryDeliveryEmails.filter(e => !retryGuestPersonalSet.has(e))
     : rawRetryDeliveryEmails;
 
-  let existing = db.nfseRetryQueue.find(item =>
-    (resCode && item.payload?.reservationCode === resCode) ||
-    (resId && Number(item.payload?.reservationId) === resId) ||
-    (cleanDoc && onlyDigits(item.payload?.tomadorCpfCnpj) === cleanDoc && Number(item.payload?.valorServico) === valor)
-  );
+  let existing = db.nfseRetryQueue.find(item => doesRetryItemMatchPayload(item, payload));
 
   const now = Date.now();
   if (existing) {
-    existing.attempts = (existing.attempts || 1) + 1;
+    const prevDocDigits = onlyDigits(existing.payload?.tomadorCpfCnpj || "");
+    const tomadorChanged = Boolean(cleanDoc && prevDocDigits && cleanDoc !== prevDocDigits);
+    existing.attempts = tomadorChanged ? 1 : ((existing.attempts || 1) + 1);
     existing.lastError = String(errorMessage || "Erro de comunicação com webservice fiscal").slice(0, 500);
     existing.updatedAt = new Date(now).toISOString();
     if (existing.payload && typeof existing.payload === "object") {
@@ -100570,6 +100673,32 @@ function enqueueNfseRetry(payload, errorMessage, engine = "padrao_nacional") {
       existing.payload.tomadorEmail = safeRetryTomadorEmail;
       existing.payload.tomadorTelefone = safeQueueTomadorTel;
       existing.payload.consolidatedGuestEmails = Array.from(retryGuestPersonalSet);
+      if (payload.tomadorNome) existing.payload.tomadorNome = payload.tomadorNome;
+      if (cleanDoc) existing.payload.tomadorCpfCnpj = cleanDoc;
+      if (payload.tomadorEndereco || payload.tomadorLogradouro) {
+        existing.payload.tomadorEndereco = payload.tomadorEndereco || payload.tomadorLogradouro || "";
+        existing.payload.tomadorLogradouro = payload.tomadorLogradouro || payload.tomadorEndereco || "";
+      }
+      if (payload.tomadorNumero !== undefined) existing.payload.tomadorNumero = payload.tomadorNumero || "";
+      if (payload.tomadorComplemento !== undefined) existing.payload.tomadorComplemento = payload.tomadorComplemento || "";
+      if (payload.tomadorBairro !== undefined) existing.payload.tomadorBairro = payload.tomadorBairro || "";
+      if (payload.tomadorCep) existing.payload.tomadorCep = payload.tomadorCep;
+      if (payload.tomadorCidade) existing.payload.tomadorCidade = payload.tomadorCidade;
+      if (payload.tomadorUf) existing.payload.tomadorUf = payload.tomadorUf;
+      if (payload.tomadorCodigoMunicipio) existing.payload.tomadorCodigoMunicipio = payload.tomadorCodigoMunicipio;
+      if (valor > 0) existing.payload.valorServico = valor;
+      if (payload.discriminacao || payload.descricaoServico) {
+        existing.payload.discriminacao = payload.discriminacao || payload.descricaoServico;
+      }
+      if (payload.companyId !== undefined) {
+        existing.payload.companyId = payload.companyId || null;
+      } else if (matchedRes?.companyId && cleanDoc.length === 14) {
+        existing.payload.companyId = matchedRes.companyId;
+      }
+      if (payload.whatsappTargetPhone) existing.payload.whatsappTargetPhone = payload.whatsappTargetPhone;
+      if (Array.isArray(payload.whatsappTargetPhones) && payload.whatsappTargetPhones.length > 0) {
+        existing.payload.whatsappTargetPhones = payload.whatsappTargetPhones;
+      }
       if (resolvedRetryRecType) existing.payload.invoiceRecipientType = resolvedRetryRecType;
       if (resolvedRetryRequesterIsGuest1 !== undefined) existing.payload.requesterIsGuest1 = resolvedRetryRequesterIsGuest1;
       if (resolvedRetryStayGuestId) existing.payload.guestId = resolvedRetryStayGuestId;
@@ -100649,6 +100778,8 @@ function enqueueNfseRetry(payload, errorMessage, engine = "padrao_nacional") {
       tomadorCpfCnpj: cleanDoc,
       tomadorEmail: safeRetryTomadorEmail,
       tomadorTelefone: safeQueueTomadorTel,
+      whatsappTargetPhone: payload.whatsappTargetPhone || "",
+      whatsappTargetPhones: Array.isArray(payload.whatsappTargetPhones) ? payload.whatsappTargetPhones : [],
       tomadorEndereco: payload.tomadorEndereco || payload.tomadorLogradouro || "",
       tomadorLogradouro: payload.tomadorLogradouro || payload.tomadorEndereco || "",
       tomadorNumero: payload.tomadorNumero || "",
@@ -100703,20 +100834,11 @@ async function processSingleNfseRetryItem(item) {
   if (!item || !item.payload) return { ok: false, error: "Item inválido" };
   const p = item.payload;
 
-  // Se já existe uma NFS-e autorizada para este tomador/valor ou reserva, limpa da fila e retorna a nota já emitida
-  const existingAuthorized = (db.invoices || []).find(i =>
-    i.status === "autorizada" && (
-      (p.reservationId && Number(i.reservationId) === Number(p.reservationId)) ||
-      (p.reservationCode && String(i.reservationCode) === String(p.reservationCode)) ||
-      (onlyDigits(i.tomadorCpfCnpj) === onlyDigits(p.tomadorCpfCnpj || item.tomadorCpfCnpj) &&
-       Number(i.valorServico || 0) === Number(p.valorServico || item.valorServico || 0))
-    )
-  );
+  // Se já existe uma NFS-e autorizada para esta mesma reserva (ou avulsa recente), limpa da fila e retorna a nota já emitida
+  const existingAuthorized = (db.invoices || []).find(i => doesAuthorizedInvoiceCoverRetryItem(i, item));
   if (existingAuthorized) {
     db.nfseRetryQueue = (db.nfseRetryQueue || []).filter(q =>
-      q.id !== item.id &&
-      !(onlyDigits(q.payload?.tomadorCpfCnpj) === onlyDigits(existingAuthorized.tomadorCpfCnpj) &&
-        Number(q.payload?.valorServico) === Number(existingAuthorized.valorServico))
+      q.id !== item.id && !doesAuthorizedInvoiceCoverRetryItem(existingAuthorized, q)
     );
     saveDatabase();
     return { ok: true, success: true, invoice: existingAuthorized };
@@ -100741,12 +100863,51 @@ async function processSingleNfseRetryItem(item) {
     let dataEmissao = new Date().toISOString();
     let emissionResult;
 
-    const cleanRetryDoc = onlyDigits(p.tomadorCpfCnpj || "");
     const matchedRetryRes = Array.isArray(db.reservations)
       ? db.reservations.find(r =>
           r && ((p.reservationId && Number(r.id) === Number(p.reservationId)) || (p.reservationCode && String(r.code) === String(p.reservationCode)))
         )
       : null;
+
+    // Se a reserva teve o tomador atualizado depois do enfileiramento (ex.: trocou de CPF PF para CNPJ PJ), sincroniza o payload antes de retransmitir!
+    if (matchedRetryRes && !p.isConsolidated) {
+      const freshConfDoc = onlyDigits(matchedRetryRes.confirmedFiscalData?.tomadorCpfCnpj || matchedRetryRes.companyCnpj || "");
+      const currentPayloadDoc = onlyDigits(p.tomadorCpfCnpj || "");
+      const resWantsCompany = ["company", "agency"].includes(String(matchedRetryRes.invoiceRecipientType || p.invoiceRecipientType || "").toLowerCase());
+      const confNewerThanItem = Boolean(
+        matchedRetryRes.confirmedFiscalData?.updatedAt &&
+        item.createdAt &&
+        new Date(matchedRetryRes.confirmedFiscalData.updatedAt).getTime() > new Date(item.createdAt).getTime()
+      );
+      if ((resWantsCompany && currentPayloadDoc.length !== 14) || (confNewerThanItem && freshConfDoc && freshConfDoc !== currentPayloadDoc)) {
+        const refreshedDraft = buildOfficialNfseDraftForReservation(db, {
+          reservation: matchedRetryRes,
+          strictRecipientMatch: true
+        });
+        const refreshedDoc = onlyDigits(refreshedDraft?.tomadorCpfCnpj || "");
+        if (refreshedDoc && (refreshedDoc.length === 14 || refreshedDoc.length === 11)) {
+          p.tomadorNome = refreshedDraft.tomadorNome || p.tomadorNome;
+          p.tomadorCpfCnpj = refreshedDoc;
+          p.invoiceRecipientType = refreshedDraft.invoiceRecipientType || p.invoiceRecipientType;
+          if (refreshedDraft.companyId) p.companyId = refreshedDraft.companyId;
+          if (refreshedDraft.agencyId) p.agencyId = refreshedDraft.agencyId;
+          if (refreshedDraft.tomadorEmail) p.tomadorEmail = refreshedDraft.tomadorEmail;
+          if (refreshedDraft.tomadorEndereco) {
+            p.tomadorEndereco = refreshedDraft.tomadorEndereco;
+            p.tomadorLogradouro = refreshedDraft.tomadorEndereco;
+          }
+          if (refreshedDraft.tomadorNumero !== undefined) p.tomadorNumero = refreshedDraft.tomadorNumero || "";
+          if (refreshedDraft.tomadorBairro !== undefined) p.tomadorBairro = refreshedDraft.tomadorBairro || "";
+          if (refreshedDraft.tomadorCep) p.tomadorCep = refreshedDraft.tomadorCep;
+          if (refreshedDraft.tomadorCidade) p.tomadorCidade = refreshedDraft.tomadorCidade;
+          if (refreshedDraft.tomadorUf) p.tomadorUf = refreshedDraft.tomadorUf;
+          if (refreshedDraft.tomadorCodigoMunicipio) p.tomadorCodigoMunicipio = refreshedDraft.tomadorCodigoMunicipio;
+          if (refreshedDraft.descricaoServico) p.discriminacao = refreshedDraft.descricaoServico;
+        }
+      }
+    }
+
+    const cleanRetryDoc = onlyDigits(p.tomadorCpfCnpj || "");
     const consolidatedRetryResList = (p.isConsolidated && Array.isArray(p.reservationIds) && Array.isArray(db.reservations))
       ? db.reservations.filter(r => r && p.reservationIds.some(rid => Number(r.id) === Number(rid) || String(r.code) === String(rid)))
       : [];
@@ -101195,17 +101356,16 @@ async function processSingleNfseRetryItem(item) {
       }
     }
     db.nfseRetryQueue = (db.nfseRetryQueue || []).filter(q =>
-      q.id !== item.id &&
-      !(p.reservationCode && q.payload?.reservationCode === p.reservationCode) &&
-      !(p.reservationId && Number(q.payload?.reservationId) === Number(p.reservationId)) &&
-      !(onlyDigits(q.payload?.tomadorCpfCnpj) === onlyDigits(p.tomadorCpfCnpj) && Number(q.payload?.valorServico) === Number(p.valorServico))
+      q.id !== item.id && !doesAuthorizedInvoiceCoverRetryItem(newInvoice, q)
     );
     const shouldForceDeliverAfterFaturadoRetry = linkedFaturadoBoletos.length > 0;
     if (process.env.NODE_ENV !== "test" && (!p.skipAutoWhatsapp || shouldForceDeliverAfterFaturadoRetry)) {
       try {
         await dispatchNfseInvoiceWhatsApp(newInvoice, {
           autoTriggered: true,
-          phone: p.whatsappTargetPhone || undefined
+          bypassTestMode: true,
+          phone: (!Array.isArray(p.whatsappTargetPhones) || p.whatsappTargetPhones.length === 0) ? (p.whatsappTargetPhone || undefined) : undefined,
+          phones: Array.isArray(p.whatsappTargetPhones) && p.whatsappTargetPhones.length > 0 ? p.whatsappTargetPhones : undefined
         });
       } catch (waErr) {
         console.warn("[NFS-e Retry Auto WhatsApp Dispatch Error]:", waErr.message);
@@ -102127,6 +102287,149 @@ app.post("/api/nfse/adn-sync", async (req, res) => {
   }
 });
 
+// Importa e vincula uma NFS-e já autorizada na SEFIN Nacional (contingência via XML/EmissorWeb)
+app.post("/api/nfse/import-authorized", async (req, res) => {
+  const userAuth = getAuthUser(req);
+  if (!userAuth || (userAuth.role !== "admin" && userAuth.role !== "dev")) {
+    return res.status(403).json({ error: "Acesso restrito a administradores." });
+  }
+  getFiscalData();
+  try {
+    const body = req.body || {};
+    const xml = String(body.rawXml || body.xml || "").trim();
+    const xmlChaveMatch = xml.match(/Id="NFS(\d{50})"/i) || xml.match(/<chaveAcesso>(\d{50})<\/chaveAcesso>/i);
+    const chaveAcesso = onlyDigits(body.chaveAcesso || (xmlChaveMatch ? xmlChaveMatch[1] : ""));
+    const numeroNfse = String(body.numeroNfse || (xml.match(/<nNFSe>(\d+)<\/nNFSe>/) || [])[1] || "").trim();
+    if (!numeroNfse || chaveAcesso.length !== 50) {
+      return res.status(400).json({ error: "Informe numeroNfse e chaveAcesso válida (50 dígitos) ou rawXml autorizado da SEFIN Nacional." });
+    }
+    const nDfse = String(body.nDFSe || (xml.match(/<nDFSe>(\d+)<\/nDFSe>/) || [])[1] || "").trim() || null;
+    const dhEmi = String(body.dataEmissao || (xml.match(/<dhProc>([^<]+)<\/dhProc>/) || xml.match(/<dhEmi>([^<]+)<\/dhEmi>/) || [])[1] || new Date().toISOString());
+    const vServ = Number(body.valorServico || (xml.match(/<vServ>([^<]+)<\/vServ>/) || [])[1] || 0);
+    const tomaBlock = (xml.match(/<toma>([\s\S]*?)<\/toma>/) || [])[1] || "";
+    const tomaDoc = onlyDigits(body.tomadorCpfCnpj || (tomaBlock.match(/<(?:CPF|CNPJ)>(\d+)<\/(?:CPF|CNPJ)>/) || [])[1] || "");
+    const tomaNome = toTitleCase(String(body.tomadorNome || (tomaBlock.match(/<xNome>([^<]+)<\/xNome>/) || [])[1] || "Tomador"));
+    const xDescServ = String(body.discriminacao || (xml.match(/<xDescServ>([\s\S]*?)<\/xDescServ>/) || [])[1] || "");
+    const matchedRes = (Array.isArray(db.reservations) && (body.reservationId || body.reservationCode))
+      ? db.reservations.find(r =>
+          r && (
+            (body.reservationId && Number(r.id) === Number(body.reservationId)) ||
+            (body.reservationCode && String(r.code).toUpperCase() === String(body.reservationCode).toUpperCase())
+          )
+        )
+      : null;
+
+    let inv = (db.invoices || []).find(i =>
+      i && (i.chaveAcesso === chaveAcesso || (String(i.numeroNfse) === numeroNfse && (!i.chaveAcesso || i.chaveAcesso === chaveAcesso)))
+    );
+    if (!inv) {
+      const maxInvId = db.invoices && db.invoices.length > 0 ? Math.max(...db.invoices.map(i => Number(i.id || 0))) : 900;
+      inv = {
+        id: maxInvId + 1,
+        numeroRps: Number(body.numeroRps || numeroNfse) || (maxInvId + 1),
+        numeroDps: String(body.numeroDps || (xml.match(/<nDPS>(\d+)<\/nDPS>/) || [])[1] || numeroNfse),
+        numeroNfse,
+        numeroNota: numeroNfse,
+        nDFSe: nDfse,
+        codigoVerificacao: String(body.codigoVerificacao || chaveAcesso.slice(-9)),
+        chaveAcesso,
+        protocoloAutorizacao: String(body.protocoloAutorizacao || `IMPORT_SEFIN_${numeroNfse}`),
+        dataEmissao: dhEmi,
+        sistemaEmissor: "padrao_nacional",
+        municipioEmissor: "Campos dos Goytacazes - RJ (3301009)",
+        regraFiscalId: "hospedagem_corpflats",
+        prestadorRazaoSocial: "Rental Miller's LTDA",
+        prestadorCnpj: "47.964.813/0001-65",
+        prestadorIm: "142591",
+        invoiceRecipientType: body.invoiceRecipientType || matchedRes?.invoiceRecipientType || (tomaDoc.length === 14 ? "company" : "guest"),
+        companyId: body.companyId || matchedRes?.companyId || null,
+        agencyId: body.agencyId || matchedRes?.agencyId || null,
+        guestId: body.guestId || matchedRes?.guestId || null,
+        guestName: body.guestName || matchedRes?.guestName || null,
+        guestPhone: body.nfHideFromGuest || matchedRes?.nfHideFromGuest ? "" : (body.guestPhone || matchedRes?.guestPhone || ""),
+        nfHideFromGuest: Boolean(body.nfHideFromGuest ?? matchedRes?.nfHideFromGuest),
+        nfDeliveryEmails: Array.isArray(body.nfDeliveryEmails) ? body.nfDeliveryEmails : (Array.isArray(matchedRes?.nfDeliveryEmails) ? matchedRes.nfDeliveryEmails : []),
+        tomadorNome: tomaNome,
+        tomadorCpfCnpj: tomaDoc,
+        tomadorEmail: String(body.tomadorEmail || (tomaBlock.match(/<email>([^<]+)<\/email>/) || [])[1] || "").trim().toLowerCase(),
+        tomadorTelefone: cleanPhone(body.tomadorTelefone || ""),
+        tomadorEndereco: String(body.tomadorEndereco || (tomaBlock.match(/<xLgr>([^<]+)<\/xLgr>/) || [])[1] || ""),
+        tomadorLogradouro: String(body.tomadorEndereco || (tomaBlock.match(/<xLgr>([^<]+)<\/xLgr>/) || [])[1] || ""),
+        tomadorNumero: String(body.tomadorNumero || (tomaBlock.match(/<nro>([^<]+)<\/nro>/) || [])[1] || ""),
+        tomadorBairro: String(body.tomadorBairro || (tomaBlock.match(/<xBairro>([^<]+)<\/xBairro>/) || [])[1] || ""),
+        tomadorCep: onlyDigits(body.tomadorCep || (tomaBlock.match(/<CEP>([^<]+)<\/CEP>/) || [])[1] || ""),
+        tomadorCidade: String(body.tomadorCidade || ""),
+        tomadorUf: String(body.tomadorUf || ""),
+        tomadorCodigoMunicipio: onlyDigits(body.tomadorCodigoMunicipio || (tomaBlock.match(/<cMun>(\d+)<\/cMun>/) || [])[1] || ""),
+        flatNumber: String(body.flatNumber || matchedRes?.flatNumber || ""),
+        checkinDate: body.checkinDate || matchedRes?.checkinDate || null,
+        checkoutDate: body.checkoutDate || matchedRes?.checkoutDate || null,
+        reservationId: matchedRes ? Number(matchedRes.id) : (body.reservationId ? Number(body.reservationId) : null),
+        reservationCode: matchedRes?.code || body.reservationCode || null,
+        reservationIds: matchedRes ? [Number(matchedRes.id)] : (body.reservationId ? [Number(body.reservationId)] : []),
+        reservationCodes: matchedRes?.code ? [matchedRes.code] : (body.reservationCode ? [body.reservationCode] : []),
+        valorServico: vServ,
+        aliquota: Number(body.aliquota || 2.0),
+        cnae: "5510802",
+        codigoServico: "09.01",
+        codigoTributacaoNacional: "09.01.04",
+        codigoTributacaoMunicipal: "001",
+        codigoTributacaoMunicipio: "551080200",
+        cNBS: "103031100",
+        discriminacao: xDescServ,
+        status: "autorizada",
+        rawXml: xml || null,
+        linkPrefeitura: `https://www.nfse.gov.br/ConsultaPublica?tpc=1&chave=${chaveAcesso}`,
+        qrCodeUrl: `https://www.nfse.gov.br/ConsultaPublica?tpc=1&chave=${chaveAcesso}`,
+        danfseUrl: `/api/nfse/danfse/${numeroNfse}`,
+        pdfUrl: `/api/nfse/pdf/${numeroNfse}`,
+        createdAt: dhEmi
+      };
+      db.invoices.unshift(inv);
+    } else if (xml && !inv.rawXml) {
+      inv.rawXml = xml;
+    }
+
+    if (matchedRes) {
+      matchedRes.invoiceId = inv.id;
+      matchedRes.numeroNfse = inv.numeroNfse;
+      matchedRes.autoInvoiceStatus = "emitted";
+      matchedRes.autoInvoiceEmittedAt = dhEmi;
+      delete matchedRes.autoInvoiceLastError;
+    }
+    if (Array.isArray(db.nfseRetryQueue)) {
+      db.nfseRetryQueue = db.nfseRetryQueue.filter(q => !doesAuthorizedInvoiceCoverRetryItem(inv, q));
+    }
+
+    let whatsappResult = null;
+    let emailResult = null;
+    if (body.sendWhatsapp === true && process.env.NODE_ENV !== "test") {
+      whatsappResult = await dispatchNfseInvoiceWhatsApp(inv, {
+        autoTriggered: false,
+        bypassTestMode: true,
+        reservation: matchedRes || null,
+        phone: body.whatsappPhone || undefined
+      }).catch(e => ({ sent: false, error: e.message }));
+    }
+    if (body.sendEmail === true && process.env.NODE_ENV !== "test") {
+      emailResult = await dispatchNfseInvoiceEmail(inv, {
+        autoTriggered: false,
+        reservation: matchedRes || null
+      }).catch(e => ({ sent: false, error: e.message }));
+    }
+
+    saveDatabase("nfse_import_authorized");
+    return res.status(201).json({
+      success: true,
+      invoice: inv,
+      whatsappResult,
+      emailResult
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 // Helper central de disparo da NFS-e (PDF + link) no WhatsApp com bypass da trava de teste (exclusivo NFS-e)
 function resolveNfseDeliveryPlan({
   invoice = null,
@@ -102996,13 +103299,12 @@ async function dispatchNfseInvoiceWhatsApp(inv, opts = {}) {
     const stayGuestSuffix = (plan.hasSeparateRequester && linkedRes?.guestName && nfWaRole !== "guest")
       ? ` (Hóspede: ${linkedRes.guestName})`
       : "";
+    const valCaptionFmt = Number(inv.valorServico || 0).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     const captionText =
-      `Olá, *${firstName}*! Tudo bem? 🧾\n\n` +
-      `Segue em anexo o *PDF oficial da sua Nota Fiscal de Serviços Eletrônica (NFS-e Padrão Nacional Nº ${numNota})* — *CorpFlats (Rental Miller's LTDA)*${inv.flatNumber ? ` referente ao Flat ${inv.flatNumber}` : ""}${stayGuestSuffix}.\n\n` +
-      `🔑 *Chave de Acesso Nacional (Gov.br):*\n${inv.chaveAcesso || ""}\n\n` +
-      `📄 *Link direto do PDF:* ${pdfUrl}\n` +
-      (nfWaHubUrl ? `📊 *Painel com todas as suas Notas e Boletos:* ${nfWaHubUrl}\n` : "") +
-      `\nAgradecemos a sua preferência e esperamos você de volta em breve! ✨`;
+      `Olá, *${firstName}*! Segue sua *NFS-e Nº ${numNota}*${inv.flatNumber ? ` (Flat ${inv.flatNumber})` : ""}${stayGuestSuffix} — *R$ ${valCaptionFmt}*. 🧾\n\n` +
+      `📄 *PDF:* ${pdfUrl}` +
+      (nfWaHubUrl ? `\n📊 *Suas notas e recibos:* ${nfWaHubUrl}` : "") +
+      `\n\nObrigado pela preferência! ✨`;
 
     const waUrl = `https://wa.me/${target.phone.startsWith("55") ? target.phone : `55${target.phone}`}?text=${encodeURIComponent(captionText)}`;
     if (!firstCaptionText) firstCaptionText = captionText;
@@ -103130,6 +103432,7 @@ async function dispatchNfseInvoiceWhatsApp(inv, opts = {}) {
   return {
     success: true,
     sent: sentDeliveries.length > 0,
+    deliveredViaZapi: sentDeliveries.length > 0 && opts.sendZapi !== false,
     pdfSent: deliveries.some(d => d.pdfSent),
     textSent: deliveries.some(d => d.textSent),
     phone: firstDelivered?.phone || "",
@@ -120227,6 +120530,19 @@ async function confirmReservationPayment(r, {
   }
 
   await ensurePaymentConfirmationDispatched(r, { wasPreReserva });
+
+  // Se a reserva já tinha feito check-out e teve a NFS-e bloqueada por pagamento pendente, redispara agora que quitou!
+  if (
+    !suppressExternalSend &&
+    r.paymentStatus === "pago_total" &&
+    !r.invoiceId &&
+    r.autoInvoiceStatus === "blocked_unpaid" &&
+    isReservationCheckoutClosedForNfse(r)
+  ) {
+    runCheckoutAutoBillingAndNfse(r, { triggerSource: "payment_settled_after_checkout" }).catch(err => {
+      console.warn("[confirmReservationPayment Auto-NFS-e Retry Error]", err?.message || err);
+    });
+  }
 }
 
 app.post("/api/pms/packages/:packageId/confirm-payment", async (req, res) => {

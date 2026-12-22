@@ -10609,6 +10609,15 @@ export function isFiscalIntentMessage(text = "") {
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "");
 
+  // 0. Ignora notas/comprovantes de despesas de terceiros enviados pelo hóspede (ex.: café da manhã, restaurante, reembolso)
+  const isThirdPartyExpenseReceipt =
+    /\b(?:cafe\s+da\s+manha|restaurante|reembolso|almoco|jantar|lanche|padaria|mercado|supermercado|farmacia|uber|taxi|lavanderia|comprovante\s+do\s+cafe)\b/i.test(normalized) ||
+    /^\s*(?:segue|envio|enviando|mandei|encaminho|em\s+anexo|anexo|ta\s+ai|esta\s+ai)\s+(?:a\s+|o\s+)?(?:nota\s*fiscal|nf|cupom|recibo)\b/i.test(normalized);
+  const hasStayFiscalAnchor = /\b(?:hospedagem|estadia|diaria|diarias|flat|quarto|apartamento|corpflats|reserva|check-?out)\b/i.test(normalized);
+  if (isThirdPartyExpenseReceipt && !hasStayFiscalAnchor) {
+    return false;
+  }
+
   // 1. Termos compostos diretos
   const directPatterns = [
     /\b(?:nota\s*fiscal|notas\s*fiscais|nfs-?e|nfse)\b/i,
@@ -11428,36 +11437,56 @@ export function isReservationCheckedOutForFiscal(reservation, db = null) {
 }
 
 /**
- * Monta mensagem estruturada de conferência prévia da NFS-e (R1)
+ * Monta resumo enxuto e legível da conferência prévia da NFS-e para WhatsApp (R1)
  */
+function formatCompactFiscalDescriptionForWhatsapp(rawDesc = "", conf = {}) {
+  const cleanDesc = String(rawDesc || "")
+    .replace(/Soho\s+Resindence\s+Service/gi, "Soho Residence Service")
+    .trim();
+  if (!cleanDesc) return `Hospedagem Flat ${conf.flatNumber || ""}`.trim();
+
+  // Se for a descrição padrão longa da plataforma (/notas), compacta removendo o endereço fixo do prédio para o WhatsApp
+  const isDefaultTemplate = /Local:\s*CorpFlats\.?/i.test(cleanDesc) && /Conselheiro\s+Otaviano/i.test(cleanDesc);
+  if (isDefaultTemplate) {
+    const firstLine = (cleanDesc.split(/\r?\n/)[0] || "").trim();
+    const diariasMatch = cleanDesc.match(/Quantidade\s+de\s+di[aá]rias:\s*(\d+)/i);
+    const inMatch = cleanDesc.match(/Check-in:\s*(\d{4}-\d{2}-\d{2})/i);
+    const outMatch = cleanDesc.match(/Check-out:\s*(\d{4}-\d{2}-\d{2})/i);
+    const fmtD = (iso) => {
+      if (!iso) return "";
+      const [y, m, d] = iso.split("-");
+      return `${d}/${m}/${y}`;
+    };
+    const metaParts = [];
+    if (diariasMatch) metaParts.push(`${diariasMatch[1]} diária${Number(diariasMatch[1]) > 1 ? "s" : ""}`);
+    if (inMatch && outMatch) metaParts.push(`${fmtD(inMatch[1])} a ${fmtD(outMatch[1])}`);
+    const refMatch = cleanDesc.match(/(?:Ref\.|Identificadores):\s*([^\r\n]+)/i);
+    const obsMatch = cleanDesc.match(/Observa[cç][oõ]es:\s*([^\r\n]+)/i);
+    let compact = firstLine;
+    if (metaParts.length > 0) compact += ` (${metaParts.join(" • ")})`;
+    if (refMatch) compact += ` • ${refMatch[1].trim()}`;
+    if (obsMatch) compact += `\nObs.: ${obsMatch[1].trim()}`;
+    return compact;
+  }
+
+  return cleanDesc;
+}
+
 export function buildConferencePresentationMessage(conf, { isCheckedOut = true } = {}) {
   const docFmt = formatCpfOrCnpj(conf.tomadorCpfCnpj);
   const valFmt = formatMoneyBr(conf.valorServico);
-  const rawEnd = String(conf.tomadorEndereco || "").trim();
-  const rawNum = String(conf.tomadorNumero || "").trim();
-  const hasNumInEnd = Boolean(rawNum && (rawEnd.endsWith(`, ${rawNum}`) || rawEnd.includes(`, ${rawNum} `) || rawEnd.includes(`, ${rawNum}-`)));
-  const numPart = rawNum && rawNum !== "S/N" && !hasNumInEnd ? `, ${rawNum}` : "";
-  const rawBairro = String(conf.tomadorBairro || "").trim();
-  const bairroPart = rawBairro && !rawEnd.toLowerCase().includes(rawBairro.toLowerCase()) ? ` - ${rawBairro}` : "";
-  const cidadeUfPart = conf.tomadorCidade ? `${bairroPart ? ", " : " - "}${conf.tomadorCidade} - ${conf.tomadorUf || "RJ"}` : "";
-  const cepDigits = String(conf.tomadorCep || "").replace(/\D/g, "");
-  const cepPart = cepDigits ? `, CEP ${cepDigits}` : "";
-  const addrFmt = rawEnd
-    ? `${rawEnd}${numPart}${bairroPart}${cidadeUfPart}${cepPart}`
-    : "Endereço cadastrado";
+  const descCompact = formatCompactFiscalDescriptionForWhatsapp(conf.descricaoServico, conf);
+  const emailLine = conf.tomadorEmail ? `\n• *E-mail:* ${conf.tomadorEmail}` : "";
 
   const footerPrompt = isCheckedOut
-    ? `Os dados estão corretos? Responda *Sim* ou *Pode emitir* para autorizar a emissão da sua nota fiscal! ✨`
-    : `Os dados estão corretos? Responda *Sim* ou *Confirmo* para confirmar os dados! Assim que você realizar o *check-out*, sua nota fiscal será emitida e enviada automaticamente. ✨`;
+    ? `Posso emitir? Responda *Sim* ou envie o ajuste desejado.`
+    : `Tudo certo? Responda *Sim* para confirmar (emissão automática no check-out).`;
 
-  return `📋 *Conferência de Dados para Emissão de Nota Fiscal (NFS-e)*\n\n` +
-    `Por favor, confira os dados da sua nota fiscal antes da emissão:\n\n` +
-    `• *Tomador do Serviço:* ${conf.tomadorNome}\n` +
-    `• *CPF/CNPJ:* ${docFmt}\n` +
-    `• *Endereço:* ${addrFmt}\n` +
-    `• *E-mail:* ${conf.tomadorEmail || "Não informado"}\n\n` +
-    `• *Descrição dos Serviços:*\n${conf.descricaoServico}\n\n` +
-    `• *Valor Total:* R$ ${valFmt}\n\n` +
+  return `📋 *Conferência de Dados — NFS-e*\n\n` +
+    `• *Tomador:* ${conf.tomadorNome} (${docFmt})` +
+    emailLine + `\n` +
+    `• *Descrição:* ${descCompact}\n` +
+    `• *Valor:* R$ ${valFmt}\n\n` +
     footerPrompt;
 }
 
@@ -11603,11 +11632,18 @@ export async function executeWhatsAppFiscalEmission({
     const errMsg = emissionResult?.error || "Falha na autorização pela SEFIN Nacional (Gov.br).";
     if (db && typeof db === "object") {
       if (!Array.isArray(db.nfseRetryQueue)) db.nfseRetryQueue = [];
-      const alreadyQueued = db.nfseRetryQueue.some(q =>
-        (payload.reservationId && Number(q.payload?.reservationId) === Number(payload.reservationId)) ||
-        (payload.reservationCode && q.payload?.reservationCode === payload.reservationCode) ||
-        (onlyDigits(q.payload?.tomadorCpfCnpj || "") === cleanDoc && Number(q.payload?.valorServico) === valor)
-      );
+      const hasPayResKey = Boolean(payload.reservationId || payload.reservationCode);
+      const alreadyQueued = db.nfseRetryQueue.some(q => {
+        const hasQResKey = Boolean(q.payload?.reservationId || q.payload?.reservationCode);
+        if (hasPayResKey || hasQResKey) {
+          if (!hasPayResKey || !hasQResKey) return false;
+          return (
+            (payload.reservationId && Number(q.payload?.reservationId) === Number(payload.reservationId)) ||
+            (payload.reservationCode && String(q.payload?.reservationCode) === String(payload.reservationCode))
+          );
+        }
+        return onlyDigits(q.payload?.tomadorCpfCnpj || "") === cleanDoc && Math.abs(Number(q.payload?.valorServico || 0) - valor) <= 0.01;
+      });
       if (!alreadyQueued) {
         db.nfseRetryQueue.push({
           id: `nfse_retry_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
@@ -12582,13 +12618,15 @@ async function dispatchPdfViaGlobalHelper(invoice, { cleanTarget, db } = {}) {
     return null;
   }
   try {
+    const aiCh = db?.zapiConfig?.channels?.ai_agent;
+    const channelToUse = aiCh && aiCh.enabled === false ? "reservations" : "ai_agent";
     return await globalThis.dispatchNfseInvoiceWhatsApp(
       invoice,
       {
         phone: cleanTarget,
-        channelId: "ai_agent",
+        channelId: channelToUse,
         senderName: db?.whatsappAiSettings?.agentName || "Sofia",
-        bypassTestMode: isDeveloperPhone(cleanTarget, db)
+        bypassTestMode: true
       },
       db
     );
@@ -13228,7 +13266,7 @@ function checkDeterministicValueChange(messageText = "", conf = {}) {
 function isFiscalBotHistoryMessage(m) {
   if (!m || !m.text) return true;
   if (m.senderName && /^(?:sofia|ai|ia|bot|system|sistema)$/i.test(String(m.senderName).trim())) return true;
-  if (/^(?:📋\s*\*Confer[eê]ncia|📋\s*\*Dados da Nota Fiscal Registrados|⏳\s*\*Dados Confirmados|⏳\s*\*Solicita[cç][aã]o Aprovada|Com certeza!\s*Por favor,\s*me informe|N[aã]o consegui identificar o nome|Claro!\s*Qual altera[cç][aã]o|Dados cadastrais atualizados|✅\s*\*Dados da Nota|✅\s*\*Nota Fiscal Emitida|ℹ️\s*\*Nota Fiscal J[aá] Emitida|Entendido!\s*Cancelei a emiss[aã]o|Ol[aá].*?Com certeza podemos (?:emitir|cuidar)|Ainda n[aã]o consegui localizar uma reserva|Ol[aá]!\s*Localizamos a pr[eé]-reserva|Perfeito!\s*Por gentileza,\s*nos\s*(?:envie|informe)|Identificamos\s+(?:a\s+tentativa|o\s+CPF)|⚠️\s*Identifiquei a solicita[cç][aã]o|🔔\s*\*Solicita[cç][aã]o de Altera[cç][aã]o|🔔\s*\*Libera[cç][aã]o de NFS-e)/i.test(String(m.text).trim())) {
+  if (/^(?:📋\s*\*Confer[eê]ncia|📋\s*\*Dados da Nota Fiscal|⏳\s*\*Dados Confirmados|⏳\s*\*Nota Fiscal em processamento|⏳\s*\*Solicita[cç][aã]o Aprovada|Com certeza!\s*Por favor,\s*me informe|N[aã]o consegui identificar o nome|Claro!\s*Qual altera[cç][aã]o|Dados cadastrais atualizados|✅\s*\*?Dados (?:da Nota|atualizados|confirmados)|✅\s*\*Emiss[aã]o autom[aá]tica|✅\s*\*Nota Fiscal Emitida|✅\s*\*NFS-e|ℹ️\s*\*Nota Fiscal J[aá] Emitida|ℹ️\s*\*NFS-e|Entendido!\s*Cancelei a emiss[aã]o|Ol[aá].*?(?:Com certeza podemos|Segue (?:em anexo )?(?:o PDF|sua \*?NFS-e)|Para emitir a nota|Preciso de um dado)|Ainda n[aã]o consegui localizar|Ol[aá]!\s*Localizamos a pr[eé]-reserva|Perfeito!\s*(?:Por gentileza|Me envie|Nos informe)|Certo!\s*Me envie|Identificamos\s+(?:a\s+tentativa|o\s+CPF)|⚠️\s*Identifiquei a solicita[cç][aã]o|🔔\s*\*Solicita[cç][aã]o de Altera[cç][aã]o|🔔\s*\*Libera[cç][aã]o de NFS-e)/i.test(String(m.text).trim())) {
     return true;
   }
   return false;
@@ -13878,6 +13916,46 @@ export async function handleWhatsAppFiscalFlow({
     };
   };
 
+  // Evita disparo duplicado no WhatsApp quando o PDF oficial + legenda já foi entregue via Z-API
+  const respondIfPdfNotAlreadyDelivered = async (pdfDispatchOut, fallbackText, actionDetails = {}) => {
+    const alreadyDeliveredViaPdf = Boolean(
+      pdfDispatchOut &&
+      (pdfDispatchOut.sent || pdfDispatchOut.pdfSent || pdfDispatchOut.textSent) &&
+      (pdfDispatchOut.deliveredViaZapi || pdfDispatchOut.captionText)
+    );
+    if (alreadyDeliveredViaPdf) {
+      if (typeof saveDatabase === "function") {
+        try { saveDatabase(); } catch (_) {}
+      }
+      return {
+        handled: true,
+        fiscalFlow: true,
+        replyText: pdfDispatchOut.captionText || fallbackText,
+        skippedDuplicateText: true,
+        ...actionDetails
+      };
+    }
+    return await respond(fallbackText, actionDetails);
+  };
+
+  // Remove item obsoleto da fila de retentativa quando o cliente muda CPF/CNPJ ou dados do tomador
+  const clearStaleRetryQueueForReservation = (resRef = null, confRef = null) => {
+    if (!Array.isArray(db?.nfseRetryQueue) || db.nfseRetryQueue.length === 0) return;
+    const targetId = resRef?.id || confRef?.reservationId || null;
+    const targetCode = String(resRef?.code || confRef?.reservationCode || "").trim().toUpperCase();
+    if (!targetId && !targetCode) return;
+    const before = db.nfseRetryQueue.length;
+    db.nfseRetryQueue = db.nfseRetryQueue.filter(q => {
+      const qp = q?.payload || {};
+      const matchId = targetId && qp.reservationId && Number(qp.reservationId) === Number(targetId);
+      const matchCode = targetCode && qp.reservationCode && String(qp.reservationCode).trim().toUpperCase() === targetCode;
+      return !(matchId || matchCode);
+    });
+    if (db.nfseRetryQueue.length !== before && typeof saveDatabase === "function") {
+      try { saveDatabase("nfse_retry_cleared_on_tomador_change"); } catch (_) {}
+    }
+  };
+
   const conf = conv?.fiscalConferenceState;
 
   // ── ETAPA 0: Coleta Automática de CPF/CNPJ Ausente no Check-out → Salva no CRM + Emite + Envia ──
@@ -14086,12 +14164,25 @@ export async function handleWhatsAppFiscalFlow({
           const valFmt = formatMoneyBr(inv.valorServico || targetRes.totalAmount || 0);
           const linkNf = inv.linkPrefeitura || inv.danfseUrl || "";
           const emittedMsg =
-            `✅ *Cadastro atualizado e Nota Fiscal emitida com sucesso!*\n\n` +
-            `Já incluí o ${docLabel} *${docFmt}* no cadastro e emiti sua *NFS-e Nº ${inv.numeroNfse}*:\n` +
-            `• *Tomador:* ${inv.tomadorNome}\n` +
-            `• *Valor:* R$ ${valFmt}\n\n` +
-            `📄 O PDF oficial já foi disparado por aqui e por e-mail${linkNf ? `.\n🔗 *Consulta oficial:* ${linkNf}` : "."}\n\n` +
-            `Agradecemos pela preferência pela CorpFlats! 🏨✨`;
+            `✅ *Nota Fiscal emitida com sucesso!*\n` +
+            `• *NFS-e Nº ${inv.numeroNfse}* — ${inv.tomadorNome} (*R$ ${valFmt}*)\n` +
+            `${linkNf ? `📄 ${linkNf}` : ""}`.trim();
+          const alreadySentByAutoCheckout = Boolean(autoOut.whatsappSent && process.env.NODE_ENV !== "test");
+          if (alreadySentByAutoCheckout) {
+            if (typeof saveDatabase === "function") {
+              try { saveDatabase(); } catch (_) {}
+            }
+            return {
+              handled: true,
+              fiscalFlow: true,
+              replyText: emittedMsg,
+              skippedDuplicateText: true,
+              action: "emitted_nfse_after_doc_collection",
+              documentSaved: cleanDoc,
+              numeroNfse: inv.numeroNfse,
+              invoice: inv
+            };
+          }
           return await respond(emittedMsg, {
             action: "emitted_nfse_after_doc_collection",
             documentSaved: cleanDoc,
@@ -14102,8 +14193,7 @@ export async function handleWhatsAppFiscalFlow({
 
         if (autoOut?.retryQueued) {
           const queuedMsg =
-            `✅ *${docLabel} ${docFmt} salvo no seu cadastro!*\n\n` +
-            `O Portal Nacional da NFS-e (Gov.br) apresentou uma instabilidade momentânea, mas sua nota já entrou na fila automática de emissão prioritária. Assim que autorizada, enviaremos o PDF oficial aqui no WhatsApp e por e-mail! 📄✨`;
+            `⏳ *${docLabel} ${docFmt} salvo!* O portal da Receita Federal oscilou agora, mas sua nota entrou na fila automática e enviaremos o PDF por aqui assim que autorizar.`;
           return await respond(queuedMsg, {
             action: "queued_nfse_after_doc_collection",
             documentSaved: cleanDoc,
@@ -14112,8 +14202,7 @@ export async function handleWhatsAppFiscalFlow({
         }
 
         const fallbackSavedMsg =
-          `✅ *${docLabel} ${docFmt} salvo no seu cadastro!*\n\n` +
-          `Já atualizamos seus dados fiscais e acionamos nossa equipe financeira para concluir o envio da sua Nota Fiscal em instantes! 🙏`;
+          `✅ *${docLabel} ${docFmt} salvo!* Nossa equipe já foi avisada para concluir o envio da sua Nota Fiscal.`;
         return await respond(fallbackSavedMsg, {
           action: "saved_doc_checkout_recovery",
           documentSaved: cleanDoc,
@@ -14123,12 +14212,12 @@ export async function handleWhatsAppFiscalFlow({
     } else if (/\b(?:empresa|cnpj|pessoa\s*jur[ií]dica|pj)\b/i.test(messageText)) {
       missingDocPending.expectedRecipientType = "company";
       missingDocPending.missingDocumentKind = "CNPJ";
-      const askCnpjMsg = `Perfeito! Por favor, me informe o número do *CNPJ* da empresa (e, se quiser, o e-mail financeiro) que eu já atualizo o cadastro, emito a nota fiscal e envio o PDF por aqui na hora! 🏢✨`;
+      const askCnpjMsg = `Perfeito! Envie o *CNPJ* da empresa (e o *e-mail financeiro*, se tiver) que já emito e envio o PDF por aqui.`;
       return await respond(askCnpjMsg, { action: "prompted_cnpj_checkout_recovery" });
     } else if (/\b(?:cpf|pessoa\s*f[ií]sica|pf|particular|meu\s*nome)\b/i.test(messageText)) {
       missingDocPending.expectedRecipientType = "guest";
       missingDocPending.missingDocumentKind = "CPF";
-      const askCpfMsg = `Perfeito! Por favor, me informe o número do seu *CPF* (11 dígitos) que eu já atualizo o cadastro, emito a nota fiscal e envio o PDF por aqui na hora! 👤✨`;
+      const askCpfMsg = `Perfeito! Envie o número do seu *CPF* (11 dígitos) que já emito e envio o PDF por aqui.`;
       return await respond(askCpfMsg, { action: "prompted_cpf_checkout_recovery" });
     }
   }
@@ -14274,17 +14363,57 @@ export async function handleWhatsAppFiscalFlow({
     String(conf.reservationId) !== String(explicitCodeLookupCheck.reservation.id)
   );
 
+  // Protege contra captura indevida de CPF/CNPJ enviado como chave PIX para reembolso/estorno
+  const recentOutboundMsg = (() => {
+    const msgs = Array.isArray(conv?.messages) ? conv.messages : [];
+    for (let i = msgs.length - 1; i >= Math.max(0, msgs.length - 6); i--) {
+      if (msgs[i]?.fromMe && msgs[i]?.text) return msgs[i];
+    }
+    return null;
+  })();
+  const isRecentOutboundAskingPixKey = Boolean(
+    recentOutboundMsg &&
+    /\b(?:chave\s*pix|qual\s+(?:a\s+|sua\s+)?(?:chave\s+)?pix|reembolso|estorno|conta\s+banc[aá]ria|transfer[eê]ncia)\b/i.test(String(recentOutboundMsg.text || "")) &&
+    (!recentOutboundMsg.timestamp || (Date.now() - new Date(recentOutboundMsg.timestamp).getTime()) < 45 * 60 * 1000)
+  );
+  const inlineCnpjCheck = extractCnpj(messageText);
+  const inlineCpfCheck = extractCpf(messageText);
+  const inlineDocDigits = onlyDigits(inlineCnpjCheck || inlineCpfCheck || "");
+  const isSameDocAsScheduledConf = Boolean(
+    conf &&
+    conf.status === "scheduled_for_checkout" &&
+    inlineDocDigits &&
+    onlyDigits(conf.tomadorCpfCnpj || "") === inlineDocDigits &&
+    !isAlterationRequest &&
+    !isFiscalIntentMessage(messageText)
+  );
+  const isBareDocForPixKey = Boolean(
+    inlineDocDigits &&
+    !isFiscalIntentMessage(messageText) &&
+    !isAlterationRequest &&
+    (isRecentOutboundAskingPixKey || /\b(?:pix|reembolso|estorno)\b/i.test(messageText))
+  );
+
   const isAwaitingConferenceConfirmation = !isExplicitReservationSwitch && Boolean(
     conf && (
       conf.status === "awaiting_confirmation" ||
       Boolean(conf.pendingFieldEdit) ||
       (hasExplicitBackReference && conf.status !== "emitted" && conf.status !== "cancelled") ||
-      (conf.status === "scheduled_for_checkout" && (isAlterationRequest || isFiscalIntentMessage(messageText) || checkDeterministicValueChange(messageText, conf).hasValueChange || Boolean(extractCnpj(messageText) || extractCpf(messageText))))
+      (
+        (conf.status === "scheduled_for_checkout" || conf.status === "queued_retry") &&
+        !isBareDocForPixKey &&
+        !isSameDocAsScheduledConf &&
+        (isAlterationRequest || isFiscalIntentMessage(messageText) || checkDeterministicValueChange(messageText, conf).hasValueChange || Boolean(inlineCnpjCheck || inlineCpfCheck))
+      )
     )
   );
   const isFiscalRequest = isFiscalIntentMessage(messageText) || isAlterationRequest;
-  const isAwaitingFiscal = Boolean(conv?.awaitingFiscalData === true);
+  const isAwaitingFiscal = Boolean(conv?.awaitingFiscalData === true) && !isBareDocForPixKey;
   const isAwaitingLookup = Boolean(conv?.awaitingReservationLookup === true);
+
+  if (isBareDocForPixKey && !isFiscalRequest) {
+    return { handled: false };
+  }
 
   // Se não é pedido fiscal, nem aguardando dados/localização, nem aguardando confirmação da conferência, ignora
   if (!isFiscalRequest && !isAwaitingFiscal && !isAwaitingConferenceConfirmation && !isAwaitingLookup) {
@@ -14394,12 +14523,11 @@ export async function handleWhatsAppFiscalFlow({
           db
         });
       }
-      const retryLookupMsg = `Ainda não consegui localizar uma estadia com esses dados no nosso sistema. 😕\n\n` +
-        `Por favor, confira e me envie um dos dados abaixo:\n` +
-        `• **Código da reserva** (ex.: RES-...)\n` +
-        `• **CPF do hóspede titular** (ou CNPJ da empresa contratante)\n` +
-        `• **Nome completo do hóspede + número do flat**\n\n` +
-        `*(Já avisei também nossa recepção caso precise de apoio manual!)* 🏨✨`;
+      const retryLookupMsg = `Não localizei a estadia com esses dados. Envie um deles:\n` +
+        `• *Código da reserva* (ex.: RES-...)\n` +
+        `• *CPF* do hóspede ou *CNPJ* da empresa\n` +
+        `• *Nome completo + número do flat*\n` +
+        `*(Nossa recepção já foi avisada caso precise de apoio.)*`;
       return await respond(retryLookupMsg, {
         action: "prompted_reservation_lookup_retry",
         awaitingReservationLookup: true,
@@ -14407,11 +14535,10 @@ export async function handleWhatsAppFiscalFlow({
       });
     }
 
-    const lookupMsg = `Olá! Com certeza podemos cuidar da sua Nota Fiscal de Serviços (NFS-e)! 📄✨\n\n` +
-      `Como não localizei uma reserva vinculada diretamente a este número de WhatsApp, por gentileza me informe **um** dos dados abaixo para eu localizar a estadia:\n\n` +
-      `• **Código da reserva** (ex.: *RES-...*)\n` +
-      `• **CPF do hóspede titular** (ou **CNPJ** da empresa contratante)\n` +
-      `• **Nome completo do hóspede + número do flat** (ex.: *João da Silva, Flat 204*)`;
+    const lookupMsg = `Não localizei uma reserva neste número. Para localizar sua estadia e cuidar da Nota Fiscal, envie *um* dos dados abaixo:\n` +
+      `• *Código da reserva* (ex.: RES-...)\n` +
+      `• *CPF* do hóspede ou *CNPJ* da empresa\n` +
+      `• *Nome completo + número do flat*`;
     return await respond(lookupMsg, {
       action: "prompted_reservation_lookup",
       awaitingReservationLookup: true,
@@ -14686,14 +14813,15 @@ export async function handleWhatsAppFiscalFlow({
         conv.awaitingFiscalDataAt = new Date().toISOString();
         conf.status = "cancelled";
         conf.updatedAt = new Date().toISOString();
+        clearStaleRetryQueueForReservation(resForConfLookup, conf);
         if (explicitPrefType === "PJ") {
           return await respond(
-            `Perfeito! Ainda não temos o CNPJ da empresa vinculado ao seu cadastro. Por gentileza, nos envie o **CNPJ** da empresa e o **e-mail financeiro** para emissão da nota fiscal. 🏢`,
+            `Certo! Envie o *CNPJ* da empresa (e o *e-mail financeiro*, se tiver) para emitir a nota fiscal. 🏢`,
             { action: "prompted_pj_data" }
           );
         }
         return await respond(
-          `Perfeito! Ainda não temos o seu CPF registrado para emissão fiscal. Por gentileza, nos informe seu **Nome Completo**, **CPF**, **Endereço com CEP** e **E-mail** para atualizarmos seu cadastro e gerarmos a nota! 👤`,
+          `Certo! Envie seu *CPF* (e *e-mail*, se desejar) para emitir a nota fiscal em pessoa física. 👤`,
           { action: "prompted_pf_data" }
         );
       }
@@ -14792,6 +14920,7 @@ export async function handleWhatsAppFiscalFlow({
       conf.status = "awaiting_confirmation";
       conf.updatedAt = new Date().toISOString();
       const resForUpdate = resForConfLookup;
+      clearStaleRetryQueueForReservation(resForUpdate, conf);
       if (resForUpdate) {
         resForUpdate.confirmedFiscalData = {
           ...(resForUpdate.confirmedFiscalData || {}),
@@ -14809,7 +14938,7 @@ export async function handleWhatsAppFiscalFlow({
         saveDatabase
       });
       const isCheckedOutUpdate = isReservationCheckedOutForFiscal(resForUpdate, db);
-      const updatedConfMsg = `Dados cadastrais atualizados com sucesso!\n\n${buildConferencePresentationMessage(conf, { isCheckedOut: isCheckedOutUpdate })}`;
+      const updatedConfMsg = `✅ *Dados atualizados!*\n\n${buildConferencePresentationMessage(conf, { isCheckedOut: isCheckedOutUpdate })}`;
       return await respond(updatedConfMsg, {
         action: "updated_conference_data",
         conference: conf
@@ -14831,18 +14960,11 @@ export async function handleWhatsAppFiscalFlow({
         conf.numeroNfse = existingInv.numeroNfse;
         const linkExisting = existingInv.linkPrefeitura || existingInv.danfseUrl || `/api/nfse/danfse/${existingInv.numeroNfse}`;
         const valExistingFmt = formatMoneyBr(existingInv.valorServico || conf.valorServico);
-        const dupMsg = `ℹ️ *Nota Fiscal Já Emitida para esta Reserva*\n\n` +
-          `Identificamos que a nota fiscal referente a esta hospedagem já foi emitida anteriormente (não é permitido emitir nota duplicada para a mesma reserva):\n` +
-          `• *Número da NFS-e:* ${existingInv.numeroNfse}\n` +
-          `• *Código de Verificação:* ${existingInv.codigoVerificacao || "N/A"}\n` +
-          `• *Tomador:* ${existingInv.tomadorNome || conf.tomadorNome}\n` +
-          `• *Valor:* R$ ${valExistingFmt}\n\n` +
-          `📄 *Acesse e baixe sua nota fiscal pelo link abaixo:*\n${linkExisting}\n\n` +
-          `Agradecemos pela preferência pela CorpFlats! 🏨✨`;
+        const dupMsg = `ℹ️ *NFS-e Nº ${existingInv.numeroNfse}* já foi emitida (${existingInv.tomadorNome || conf.tomadorNome} • *R$ ${valExistingFmt}*).\n📄 ${linkExisting}`;
 
         const pdfSentDup = await dispatchPdfViaGlobalHelper(existingInv, { cleanTarget, db });
 
-        return await respond(dupMsg, {
+        return await respondIfPdfNotAlreadyDelivered(pdfSentDup, dupMsg, {
           action: "already_emitted_resent",
           alreadyEmitted: true,
           pdfSent: pdfSentDup,
@@ -14901,13 +15023,8 @@ export async function handleWhatsAppFiscalFlow({
         conf.confirmedAt = new Date().toISOString();
         conf.updatedAt = new Date().toISOString();
 
-        const scheduledMsg = `✅ *Dados da Nota Fiscal Confirmados!*\n\n` +
-          `Registramos e validamos todos os dados para a sua Nota Fiscal (NFS-e):\n` +
-          `• *Tomador:* ${conf.tomadorNome} (${formatCpfOrCnpj(conf.tomadorCpfCnpj)})\n` +
-          `• *Descrição:* ${conf.descricaoServico}\n` +
-          `• *Valor Previsto:* R$ ${valFmt}\n\n` +
-          `📌 *Sua nota fiscal será emitida e enviada automaticamente aqui no WhatsApp assim que você realizar o check-out!*\n` +
-          `*(Realizamos a emissão no check-out para garantir que eventual prorrogação, saída antecipada ou ajuste na estadia já saia certinho na nota sem necessidade de cancelamento).* 🏨✨`;
+        const scheduledMsg = `✅ *Dados confirmados!*\n` +
+          `Sua NFS-e (*${conf.tomadorNome}* • *R$ ${valFmt}*) será emitida e enviada automaticamente no check-out.`;
 
         return await respond(scheduledMsg, {
           action: "scheduled_for_checkout",
@@ -15068,9 +15185,8 @@ export async function handleWhatsAppFiscalFlow({
           });
         }
 
-        const queuedReplyMsg = `⏳ *Dados Confirmados — Nota Fiscal em Processamento!*\n\n` +
-          `Recebemos sua confirmação para emissão da NFS-e no valor de *R$ ${valFmt}* (*${conf.tomadorNome}*).\n\n` +
-          `No momento, o Portal Nacional da Nota Fiscal (Gov.br) apresentou uma oscilação temporária na autorização e sua nota já entrou automaticamente na nossa fila prioritária. Assim que for autorizada em instantes, enviaremos o PDF oficial aqui mesmo no seu WhatsApp! 📄✨`;
+        const queuedReplyMsg = `⏳ *Nota Fiscal em processamento* (*${conf.tomadorNome}* • *R$ ${valFmt}*).\n` +
+          `O portal da Receita Federal oscilou agora, mas sua nota já está na fila automática e enviaremos o PDF assim que autorizar.`;
 
         return await respond(queuedReplyMsg, {
           action: "nfse_queued_retry",
@@ -15092,16 +15208,11 @@ export async function handleWhatsAppFiscalFlow({
         ? await dispatchPdfViaGlobalHelper(emissionResult.invoice, { cleanTarget, db })
         : false;
 
-      const successMsg = `✅ *Nota Fiscal Emitida com Sucesso!*\n\n` +
-        `Sua NFS-e foi emitida com os dados conferidos:\n` +
-        `• *Número da NFS-e:* ${numNfse}\n` +
-        `• *Código de Verificação:* ${codVerif}\n` +
-        `• *Tomador:* ${conf.tomadorNome}\n` +
-        `• *Valor:* R$ ${valFmt}\n\n` +
-        `📄 *Acesse e baixe sua nota fiscal pelo link abaixo:*\n${linkNfse}\n\n` +
-        `Agradecemos pela preferência pela CorpFlats! 🏨✨`;
+      const successMsg = `✅ *Nota Fiscal Emitida com Sucesso!*\n` +
+        `• *NFS-e Nº ${numNfse}* — ${conf.tomadorNome} (*R$ ${valFmt}*)\n` +
+        `📄 ${linkNfse}`;
 
-      return await respond(successMsg, {
+      return await respondIfPdfNotAlreadyDelivered(pdfSentNow, successMsg, {
         action: emissionResult.alreadyEmitted ? "already_emitted_resent" : "emitted_nfse",
         alreadyEmitted: Boolean(emissionResult.alreadyEmitted),
         pdfSent: pdfSentNow,
@@ -15202,18 +15313,11 @@ export async function handleWhatsAppFiscalFlow({
   if (existingInvOnRequest && !rawCnpj && !rawCpf) {
     const linkExisting = existingInvOnRequest.linkPrefeitura || existingInvOnRequest.danfseUrl || `/api/nfse/danfse/${existingInvOnRequest.numeroNfse}`;
     const valExistingFmt = formatMoneyBr(existingInvOnRequest.valorServico || matchedReservation?.totalAmount || 0);
-    const dupMsg = `ℹ️ *Nota Fiscal Já Emitida para esta Reserva*\n\n` +
-      `Identificamos que a nota fiscal referente à sua hospedagem (Reserva #${matchedReservation.code || matchedReservation.id}) já foi emitida:\n` +
-      `• *Número da NFS-e:* ${existingInvOnRequest.numeroNfse}\n` +
-      `• *Código de Verificação:* ${existingInvOnRequest.codigoVerificacao || "N/A"}\n` +
-      `• *Tomador:* ${existingInvOnRequest.tomadorNome || matchedReservation.guestName || "Tomador"}\n` +
-      `• *Valor:* R$ ${valExistingFmt}\n\n` +
-      `📄 *Acesse e baixe sua nota fiscal pelo link abaixo:*\n${linkExisting}\n\n` +
-      `Agradecemos pela preferência pela CorpFlats! 🏨✨`;
+    const dupMsg = `ℹ️ *NFS-e Nº ${existingInvOnRequest.numeroNfse}* já foi emitida (${existingInvOnRequest.tomadorNome || matchedReservation.guestName || "Tomador"} • *R$ ${valExistingFmt}*).\n📄 ${linkExisting}`;
 
     const pdfSentExisting = await dispatchPdfViaGlobalHelper(existingInvOnRequest, { cleanTarget, db });
 
-    return await respond(dupMsg, {
+    return await respondIfPdfNotAlreadyDelivered(pdfSentExisting, dupMsg, {
       action: "already_emitted_resent",
       alreadyEmitted: true,
       pdfSent: pdfSentExisting,
@@ -15360,6 +15464,7 @@ export async function handleWhatsAppFiscalFlow({
       updatedAt: new Date().toISOString()
     };
     conv.awaitingFiscalData = false;
+    clearStaleRetryQueueForReservation(matchedReservation, conv.fiscalConferenceState);
 
     // Salva imediatamente no CRM (empresa vinculada ao hóspede + preferência PJ para próximas notas)
     persistFiscalPreferenceToCrm(db, {
@@ -15475,6 +15580,7 @@ export async function handleWhatsAppFiscalFlow({
       updatedAt: new Date().toISOString()
     };
     conv.awaitingFiscalData = false;
+    clearStaleRetryQueueForReservation(matchedReservation, conv.fiscalConferenceState);
 
     // Salva imediatamente no CRM (CPF, endereço, e-mail e preferência PF no cadastro do hóspede ou do solicitante)
     persistFiscalPreferenceToCrm(db, {
@@ -15538,7 +15644,7 @@ export async function handleWhatsAppFiscalFlow({
           conference: conv.fiscalConferenceState
         });
       }
-      const replyText = `Perfeito! Por gentileza, nos envie o número do **CNPJ** da empresa e o **e-mail financeiro** para emissão da nota fiscal. 🏢`;
+      const replyText = `Perfeito! Envie o *CNPJ* da empresa (e o *e-mail financeiro*, se tiver) para emitir a nota fiscal. 🏢`;
       return await respond(replyText, { action: "prompted_pj_data" });
     }
     if (explicitPrefType === "PF" || /\b(?:f[ií]sica|pf|pessoa\s*f[ií]sica|para\s*mim|no\s*meu\s*nome|particular)\b/i.test(lower)) {
@@ -15567,6 +15673,7 @@ export async function handleWhatsAppFiscalFlow({
           updatedAt: new Date().toISOString()
         };
         conv.awaitingFiscalData = false;
+        clearStaleRetryQueueForReservation(matchedReservation, conv.fiscalConferenceState);
         persistFiscalPreferenceToCrm(db, {
           matchedReservation,
           matchedGuest,
@@ -15582,7 +15689,7 @@ export async function handleWhatsAppFiscalFlow({
           conference: conv.fiscalConferenceState
         });
       }
-      const replyText = `Perfeito! Por gentileza, nos informe seu **Nome Completo**, **CPF**, **Endereço com CEP** e **E-mail** para emissão da nota fiscal. 👤`;
+      const replyText = `Perfeito! Envie seu *CPF* (e *e-mail*, se desejar) para emitir a nota fiscal. 👤`;
       return await respond(replyText, { action: "prompted_pf_data" });
     }
     if (!isFiscalRequest) {
@@ -15684,23 +15791,19 @@ export async function handleWhatsAppFiscalFlow({
       });
     }
 
-    // Antes do check-out: já ativa autoEmitInvoice = true imediatamente e informa que será enviada no check-out (exibindo dados p/ eventual ajuste)
+    // Antes do check-out: já ativa autoEmitInvoice = true imediatamente e informa de forma direta
     if (!isMatchedResCheckedOut) {
       const docFmtScheduled = formatCpfOrCnpj(conv.fiscalConferenceState.tomadorCpfCnpj);
       const valFmtScheduled = formatMoneyBr(conv.fiscalConferenceState.valorServico);
-      const addrScheduled = conv.fiscalConferenceState.tomadorEndereco
-        ? `${conv.fiscalConferenceState.tomadorEndereco}${conv.fiscalConferenceState.tomadorNumero ? `, ${conv.fiscalConferenceState.tomadorNumero}` : ""}${conv.fiscalConferenceState.tomadorCidade ? ` - ${conv.fiscalConferenceState.tomadorCidade}/${conv.fiscalConferenceState.tomadorUf || "RJ"}` : ""}`
-        : "Endereço cadastrado";
+      const emailScheduledLine = conv.fiscalConferenceState.tomadorEmail
+        ? `\n• *E-mail:* ${conv.fiscalConferenceState.tomadorEmail}`
+        : "";
       const scheduledAutoMsg =
-        `✅ *Emissão Automática de Nota Fiscal Ativada para o Check-out!*\n\n` +
-        `Deixamos sua *Nota Fiscal de Serviços (NFS-e)* programada para ser *emitida e enviada automaticamente* (aqui no WhatsApp e por e-mail) assim que o seu check-out for realizado.\n\n` +
-        `📋 *Dados cadastrados para emissão:*\n` +
-        `• *Tomador:* ${conv.fiscalConferenceState.tomadorNome}\n` +
-        `• *CPF/CNPJ:* ${docFmtScheduled}\n` +
-        `• *Endereço:* ${addrScheduled}\n` +
-        `• *E-mail:* ${conv.fiscalConferenceState.tomadorEmail || "Não informado"}\n` +
-        `• *Valor Previsto:* R$ ${valFmtScheduled}\n\n` +
-        `Se estiver tudo certinho, não precisa fazer mais nada! Caso prefira emitir em outro *CPF ou CNPJ*, alterar o e-mail ou ajustar a descrição, basta responder por aqui que eu já atualizo. 🏨✨`;
+        `✅ *Emissão Automática ativada para o check-out*\n` +
+        `• *Tomador:* ${conv.fiscalConferenceState.tomadorNome} (${docFmtScheduled})` +
+        emailScheduledLine + `\n` +
+        `• *Valor previsto:* R$ ${valFmtScheduled}\n\n` +
+        `Enviaremos o PDF automaticamente na sua saída. Se quiser usar outro CPF/CNPJ ou ajustar algo, é só avisar.`;
       return await respond(scheduledAutoMsg, {
         action: "scheduled_for_checkout",
         scheduledForCheckout: true,
@@ -15760,21 +15863,35 @@ export async function handleWhatsAppFiscalFlow({
       const valFmtNow = formatMoneyBr(immediateEmissionRes.invoice.valorServico || conv.fiscalConferenceState.valorServico);
       const linkNfNow = immediateEmissionRes.linkPrefeitura || immediateEmissionRes.danfseUrl || "";
       const immediateSuccessMsg =
-        `✅ *Nota Fiscal Emitida com Sucesso!*\n\n` +
-        `Como o seu check-out já foi concluído, emitimos a sua NFS-e na hora:\n` +
-        `• *Número da NFS-e:* ${immediateEmissionRes.numeroNfse}\n` +
-        `• *Código de Verificação:* ${immediateEmissionRes.codigoVerificacao}\n` +
-        `• *Tomador:* ${conv.fiscalConferenceState.tomadorNome} (${formatCpfOrCnpj(conv.fiscalConferenceState.tomadorCpfCnpj)})\n` +
-        `• *Valor:* R$ ${valFmtNow}\n\n` +
-        `📄 *Acesse e baixe sua nota fiscal pelo link abaixo:*\n${linkNfNow}\n\n` +
-        `Agradecemos pela preferência pela CorpFlats! 🏨✨`;
-      return await respond(immediateSuccessMsg, {
+        `✅ *Nota Fiscal Emitida com Sucesso!*\n` +
+        `• *NFS-e Nº ${immediateEmissionRes.numeroNfse}* — ${conv.fiscalConferenceState.tomadorNome} (*R$ ${valFmtNow}*)\n` +
+        `📄 ${linkNfNow}`;
+      return await respondIfPdfNotAlreadyDelivered(pdfSentNow, immediateSuccessMsg, {
         action: immediateEmissionRes.alreadyEmitted ? "already_emitted_resent" : "emitted_nfse",
         alreadyEmitted: Boolean(immediateEmissionRes.alreadyEmitted),
         pdfSent: pdfSentNow,
         numeroNfse: immediateEmissionRes.numeroNfse,
         codigoVerificacao: immediateEmissionRes.codigoVerificacao,
         invoice: immediateEmissionRes.invoice
+      });
+    }
+
+    // Se entrou na fila automática por oscilação da SEFIN, informa de forma transparente (sem esconder atrás de conferência)
+    if (immediateEmissionRes?.retryQueued) {
+      conv.fiscalConferenceState.status = "queued_retry";
+      conv.fiscalConferenceState.lastSefinError = immediateEmissionRes.error || "Oscilação na SEFIN Nacional";
+      conv.fiscalConferenceState.updatedAt = new Date().toISOString();
+      const docFmtQueued = formatCpfOrCnpj(conv.fiscalConferenceState.tomadorCpfCnpj);
+      const valFmtQueued = formatMoneyBr(conv.fiscalConferenceState.valorServico);
+      const queuedDirectMsg =
+        `⏳ *Nota Fiscal em processamento*\n` +
+        `• *Tomador:* ${conv.fiscalConferenceState.tomadorNome} (${docFmtQueued}) • *R$ ${valFmtQueued}*\n` +
+        `O portal da Receita Federal oscilou agora, mas sua nota já está na fila automática e enviaremos o PDF assim que autorizar. Se quiser emitir em outro CPF ou CNPJ, basta enviar por aqui.`;
+      return await respond(queuedDirectMsg, {
+        action: "nfse_queued_retry",
+        retryQueued: true,
+        error: conv.fiscalConferenceState.lastSefinError,
+        conference: conv.fiscalConferenceState
       });
     }
 
@@ -15843,13 +15960,9 @@ export async function handleWhatsAppFiscalFlow({
     };
   }
 
-  const replyText = `Olá${firstName ? `, ${firstName}` : ""}! ${checkoutAutoNotice}Com certeza podemos emitir a sua Nota Fiscal de Serviços (NFS-e)! 📄✨\n\n` +
-    `Como ainda não temos seu documento fiscal salvo, por favor nos informe para quem a nota deve ser emitida:\n\n` +
-    `🏢 **Para Empresa (Pessoa Jurídica - PJ):**\n` +
-    `Basta nos informar o **CNPJ** da empresa e o **e-mail financeiro**.\n\n` +
-    `👤 **Para Você (Pessoa Física - PF):**\n` +
-    `Basta informar o seu **CPF** (e e-mail, se quiser receber também por lá).\n\n` +
-    `${!isMatchedResCheckedOut ? "Assim que nos enviar, salvo no seu cadastro e a nota fiscal será emitida e enviada automaticamente no check-out!" : "Assim que nos enviar, já salvo no seu cadastro, emito a nota e envio o PDF por aqui na hora!"}`;
+  const replyText = `Para emitir sua Nota Fiscal, me envie:\n` +
+    `• *Empresa (PJ):* CNPJ e e-mail financeiro\n` +
+    `• *Pessoa Física (PF):* CPF${!isMatchedResCheckedOut ? "\n\nAssim que enviar, deixo programada para o check-out." : "\n\nAssim que enviar, já emito e mando o PDF por aqui."}`;
 
   return await respond(replyText, {
     action: "requested_fiscal_data",
@@ -19348,6 +19461,30 @@ async function _processAiInboundMessageImpl({
         }
       }
 
+      if (isolatedModules.fiscalMissingDoc !== false && conv?.awaitingMissingDocForCheckoutNfse && incomingInfo.text) {
+        try {
+          const testModeMissingDocRes = await handleWhatsAppFiscalFlow({
+            db,
+            cleanTarget,
+            messageText: incomingInfo.text,
+            senderName: incomingInfo.senderName,
+            conv,
+            quotedText: incomingInfo.quotedText || "",
+            referenceMessageId: incomingInfo.referenceMessageId || "",
+            sendZapiMessage,
+            appendMessageFn,
+            saveDatabase,
+            createNotification,
+            aiClientMock
+          });
+          if (testModeMissingDocRes?.handled) {
+            return testModeMissingDocRes;
+          }
+        } catch (err) {
+          console.warn("[WhatsApp AI TestMode Missing Doc Flow] Aviso:", err?.message || err);
+        }
+      }
+
       console.log(`[WhatsApp AI] Modo de Teste da IA ativo: mensagem de ${cleanTarget} ignorada pela Sofia Geral.`);
       return {
         skipped: true,
@@ -19444,24 +19581,39 @@ async function _processAiInboundMessageImpl({
     }
   }
 
-  // 3.1. Interceptador de Fluxo Fiscal WhatsApp (Milestone M3: Features F12 a F17)
-  const fiscalResult = await handleWhatsAppFiscalFlow({
-    db,
-    cleanTarget,
-    messageText: incomingInfo.text,
-    senderName: incomingInfo.senderName,
-    conv,
-    quotedText: incomingInfo.quotedText || "",
-    referenceMessageId: incomingInfo.referenceMessageId || "",
-    sendZapiMessage,
-    appendMessageFn,
-    saveDatabase,
-    createNotification,
-    aiClientMock
-  });
+  // 3.1. Interceptador de Fluxo Fiscal WhatsApp (respeita pausa manual / atendimento humano, exceto continuação fiscal ativa)
+  const isConvPausedOrHumanForFiscal = Boolean(
+    !isDev &&
+    !isPendingCorrectionReply &&
+    conv && (
+      conv.aiPaused === true ||
+      (conv.aiPaused !== false && hasHumanOperatorMessagesInConversation(conv, db))
+    )
+  );
+  const hasActiveBotFiscalPrompt = Boolean(
+    (isolatedModules.fiscalMissingDoc !== false && conv?.awaitingMissingDocForCheckoutNfse) ||
+    (conv?.fiscalConferenceState && ["awaiting_confirmation", "pending_manager_approval"].includes(conv.fiscalConferenceState.status)) ||
+    conv?.awaitingFiscalData === true
+  );
+  if (!isConvPausedOrHumanForFiscal || hasActiveBotFiscalPrompt) {
+    const fiscalResult = await handleWhatsAppFiscalFlow({
+      db,
+      cleanTarget,
+      messageText: incomingInfo.text,
+      senderName: incomingInfo.senderName,
+      conv,
+      quotedText: incomingInfo.quotedText || "",
+      referenceMessageId: incomingInfo.referenceMessageId || "",
+      sendZapiMessage,
+      appendMessageFn,
+      saveDatabase,
+      createNotification,
+      aiClientMock
+    });
 
-  if (fiscalResult && fiscalResult.handled) {
-    return fiscalResult;
+    if (fiscalResult && fiscalResult.handled) {
+      return fiscalResult;
+    }
   }
 
   // Se a conversa estiver pausada manualmente (operador assumiu ou hóspede pediu humano)

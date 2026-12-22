@@ -6331,11 +6331,11 @@ export default function FiscalInvoicesPage() {
                               <div className="flex items-center gap-1.5 flex-wrap font-mono">
                                 <span className="font-black text-sm text-foreground">#{item.id}</span>
                                 <Badge variant="outline" className="text-[10px] font-bold">
-                                  {item.attempts || 1} / 5 tent.
+                                  {item.attempts || 1} / {item.maxAttempts || 24} tent.
                                 </Badge>
                               </div>
                               <div className="text-[11px] text-muted-foreground font-mono">
-                                Criado: {item.createdAt ? new Date(item.createdAt).toLocaleTimeString("pt-BR") : "—"} • Próx.: {item.nextRetry ? new Date(item.nextRetry).toLocaleTimeString("pt-BR") : "Em espera"}
+                                Criado: {item.createdAt ? new Date(item.createdAt).toLocaleTimeString("pt-BR") : "—"} • Próx.: {(item.nextRetryAt || item.nextRetry) ? new Date(item.nextRetryAt || item.nextRetry).toLocaleTimeString("pt-BR") : (item.status === "exhausted" ? "Esgotado" : "Em espera")}
                               </div>
                             </div>
                             <div className="font-black text-base text-foreground font-mono tabular-nums shrink-0">
@@ -6426,11 +6426,11 @@ export default function FiscalInvoicesPage() {
                               </td>
                               <td className="p-3.5">
                                 <Badge variant="outline" className="text-[10px] font-bold">
-                                  {item.attempts || 1} / 5
+                                  {item.attempts || 1} / {item.maxAttempts || 24}
                                 </Badge>
                               </td>
                               <td className="p-3.5 text-muted-foreground text-[11px]">
-                                {item.nextRetry ? new Date(item.nextRetry).toLocaleTimeString("pt-BR") : "Em espera"}
+                                {(item.nextRetryAt || item.nextRetry) ? new Date(item.nextRetryAt || item.nextRetry).toLocaleTimeString("pt-BR") : (item.status === "exhausted" ? "Esgotado" : "Em espera")}
                               </td>
                               <td className="p-3.5 text-right">
                                 <div className="flex items-center justify-end gap-1.5">

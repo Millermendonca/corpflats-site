@@ -2,7 +2,9 @@ import fs from "fs";
 import path from "path";
 import crypto from "crypto";
 import zlib from "zlib";
+import http from "http";
 import https from "https";
+import tls from "tls";
 import { fileURLToPath } from "url";
 import forge from "node-forge";
 import { SignedXml } from "xml-crypto";
@@ -2298,83 +2300,92 @@ export async function generateNfsePdfBuffer(invoice = {}) {
 const ADN_HOST_HOMOLOG = "adn.producaorestrita.nfse.gov.br";
 const ADN_HOST_PROD = "adn.nfse.gov.br";
 
-export async function transmitDpsToNationalAdn(dpsXml, environment = "producao") {
-  const pfx = getCertPfxBuffer();
-  if (!pfx) {
-    throw new Error("Certificado Digital A1 não configurado no servidor.");
-  }
+const DEFAULT_SEFIN_MTLS_TIMEOUT_MS = Math.max(15000, Number(process.env.NFSE_MTLS_TIMEOUT_MS) || 30000);
 
-  const hostname = environment === "producao"
-    ? "sefin.nfse.gov.br"
-    : "sefin.producaorestrita.nfse.gov.br";
-
-  const gzipped = zlib.gzipSync(Buffer.from(dpsXml, "utf-8"));
-  const b64 = gzipped.toString("base64");
-  const postJson = JSON.stringify({ dpsXmlGZipB64: b64 });
-
+function openProxyConnectSocket(proxyUrlStr, targetHost, targetPort, timeoutMs) {
   return new Promise((resolve, reject) => {
-    const req = https.request({
-      hostname,
-      port: 443,
-      path: "/sefinnacional/nfse",
-      method: "POST",
-      pfx,
-      passphrase: CERT_PASS,
-      rejectUnauthorized: process.env.NFSE_ALLOW_INSECURE_TLS === "true" ? false : true,
-      timeout: 15000,
-      headers: {
-        "Content-Type": "application/json",
-        "Content-Length": Buffer.byteLength(postJson)
+    let parsed;
+    try {
+      parsed = new URL(proxyUrlStr);
+    } catch {
+      return reject(new Error(`NFSE_PROXY_URL inválida: ${proxyUrlStr}`));
+    }
+    const isHttpsProxy = parsed.protocol === "https:";
+    const proxyHost = parsed.hostname;
+    const proxyPort = Number(parsed.port) || (isHttpsProxy ? 443 : 80);
+    const connectHeaders = {
+      Host: `${targetHost}:${targetPort}`
+    };
+    if (parsed.username || parsed.password) {
+      const auth = Buffer.from(`${decodeURIComponent(parsed.username || "")}:${decodeURIComponent(parsed.password || "")}`).toString("base64");
+      connectHeaders["Proxy-Authorization"] = `Basic ${auth}`;
+    }
+    const mod = isHttpsProxy ? https : http;
+    const proxyReq = mod.request({
+      hostname: proxyHost,
+      port: proxyPort,
+      method: "CONNECT",
+      path: `${targetHost}:${targetPort}`,
+      headers: connectHeaders,
+      timeout: timeoutMs,
+      family: 4
+    });
+    proxyReq.on("connect", (res, socket) => {
+      if (res.statusCode !== 200) {
+        socket.destroy();
+        return reject(new Error(`Proxy NFSE CONNECT retornou HTTP ${res.statusCode}`));
       }
-    }, (res) => {
-      let data = "";
-      res.on("data", chunk => data += chunk);
-      res.on("end", () => {
-        try {
-          const json = JSON.parse(data);
-          resolve({
-            statusCode: res.statusCode,
-            response: json,
-            raw: data
-          });
-        } catch {
-          resolve({
-            statusCode: res.statusCode,
-            response: null,
-            raw: data
-          });
-        }
-      });
+      resolve(socket);
     });
-
-    req.on("error", (err) => reject(err));
-    req.on("timeout", () => {
-      req.destroy();
-      reject(new Error("Tempo limite de conexão (15s) excedido com o servidor da SEFIN Nacional."));
+    proxyReq.on("timeout", () => {
+      proxyReq.destroy();
+      reject(new Error(`Timeout (${Math.round(timeoutMs / 1000)}s) ao conectar no proxy fiscal brasileiro.`));
     });
-
-    req.write(postJson);
-    req.end();
+    proxyReq.on("error", reject);
+    proxyReq.end();
   });
 }
 
-function mtlsGetJson(hostname, reqPath) {
-  const pfx = getCertPfxBuffer();
-  if (!pfx) {
-    return Promise.reject(new Error("Certificado Digital A1 não configurado no servidor."));
-  }
-  return new Promise((resolve, reject) => {
-    const req = https.request({
-      hostname,
-      port: 443,
-      path: reqPath,
-      method: "GET",
+async function performMtlsHttpsRequest({
+  hostname,
+  reqPath,
+  method = "GET",
+  body = null,
+  headers = {},
+  pfx,
+  passphrase = CERT_PASS,
+  timeoutMs = DEFAULT_SEFIN_MTLS_TIMEOUT_MS,
+  timeoutErrorMessage = null
+}) {
+  const rejectUnauthorized = process.env.NFSE_ALLOW_INSECURE_TLS === "true" ? false : true;
+  const proxyUrl = String(process.env.NFSE_PROXY_URL || "").trim();
+  const reqOpts = {
+    hostname,
+    port: 443,
+    path: reqPath,
+    method,
+    pfx,
+    passphrase,
+    rejectUnauthorized,
+    timeout: timeoutMs,
+    family: 4,
+    headers
+  };
+
+  if (proxyUrl) {
+    const tunnelSocket = await openProxyConnectSocket(proxyUrl, hostname, 443, timeoutMs);
+    reqOpts.agent = false;
+    reqOpts.createConnection = () => tls.connect({
+      socket: tunnelSocket,
+      servername: hostname,
       pfx,
-      passphrase: CERT_PASS,
-      rejectUnauthorized: process.env.NFSE_ALLOW_INSECURE_TLS === "true" ? false : true,
-      timeout: 15000,
-      headers: { Accept: "application/json" }
-    }, (res) => {
+      passphrase,
+      rejectUnauthorized
+    });
+  }
+
+  return new Promise((resolve, reject) => {
+    const req = https.request(reqOpts, (res) => {
       let data = "";
       res.on("data", chunk => data += chunk);
       res.on("end", () => {
@@ -2388,9 +2399,61 @@ function mtlsGetJson(hostname, reqPath) {
     req.on("error", reject);
     req.on("timeout", () => {
       req.destroy();
-      reject(new Error(`Timeout na consulta mTLS em ${hostname}${reqPath}`));
+      reject(new Error(timeoutErrorMessage || `Tempo limite de conexão (${Math.round(timeoutMs / 1000)}s) excedido com o servidor da SEFIN Nacional.`));
     });
+    if (body !== null && body !== undefined) {
+      req.write(body);
+    }
     req.end();
+  });
+}
+
+export async function transmitDpsToNationalAdn(dpsXml, environment = "producao") {
+  const pfx = getCertPfxBuffer();
+  if (!pfx) {
+    throw new Error("Certificado Digital A1 não configurado no servidor.");
+  }
+
+  const hostname = environment === "producao"
+    ? "sefin.nfse.gov.br"
+    : "sefin.producaorestrita.nfse.gov.br";
+
+  const gzipped = zlib.gzipSync(Buffer.from(dpsXml, "utf-8"));
+  const b64 = gzipped.toString("base64");
+  const postJson = JSON.stringify({ dpsXmlGZipB64: b64 });
+  const timeoutMs = DEFAULT_SEFIN_MTLS_TIMEOUT_MS;
+
+  return performMtlsHttpsRequest({
+    hostname,
+    reqPath: "/sefinnacional/nfse",
+    method: "POST",
+    body: postJson,
+    pfx,
+    passphrase: CERT_PASS,
+    timeoutMs,
+    timeoutErrorMessage: `Tempo limite de conexão (${Math.round(timeoutMs / 1000)}s) excedido com o servidor da SEFIN Nacional.`,
+    headers: {
+      "Content-Type": "application/json",
+      "Content-Length": Buffer.byteLength(postJson)
+    }
+  });
+}
+
+function mtlsGetJson(hostname, reqPath) {
+  const pfx = getCertPfxBuffer();
+  if (!pfx) {
+    return Promise.reject(new Error("Certificado Digital A1 não configurado no servidor."));
+  }
+  const timeoutMs = DEFAULT_SEFIN_MTLS_TIMEOUT_MS;
+  return performMtlsHttpsRequest({
+    hostname,
+    reqPath,
+    method: "GET",
+    pfx,
+    passphrase: CERT_PASS,
+    timeoutMs,
+    timeoutErrorMessage: `Timeout na consulta mTLS (${Math.round(timeoutMs / 1000)}s) em ${hostname}${reqPath}`,
+    headers: { Accept: "application/json" }
   });
 }
 
@@ -2411,9 +2474,10 @@ export async function consultNationalDpsById(idDps, environment = "producao") {
   return mtlsGetJson(hostname, `/sefinnacional/dps/${encodeURIComponent(String(idDps || "").trim())}`);
 }
 
-export async function fetchNationalDfeFromAdn(nsu = 0, environment = "producao") {
+export async function fetchNationalDfeFromAdn(nsu = 0, environment = "producao", cnpjConsulta = "47964813000165") {
   const hostname = environment === "producao" ? ADN_HOST_PROD : ADN_HOST_HOMOLOG;
-  const res = await mtlsGetJson(hostname, `/contribuintes/DFe/${Number(nsu) || 0}`);
+  const cleanCnpj = onlyDigits(cnpjConsulta || "") || "47964813000165";
+  const res = await mtlsGetJson(hostname, `/contribuintes/DFe/${Number(nsu) || 0}?cnpjConsulta=${cleanCnpj}`);
   if (Array.isArray(res.response?.LoteDFe)) {
     res.response.LoteDFe = res.response.LoteDFe.map((item) => {
       let xmlDecoded = null;
@@ -2499,54 +2563,39 @@ export async function cancelNationalNfseByChave({
   const postJson = JSON.stringify({ pedidoRegistroEventoXmlGZipB64: gzipB64 });
   const hostname = environment === "producao" ? "sefin.nfse.gov.br" : "sefin.producaorestrita.nfse.gov.br";
 
-  return new Promise((resolve, reject) => {
-    const req = https.request({
-      hostname,
-      port: 443,
-      path: `/sefinnacional/nfse/${cleanChave}/eventos`,
-      method: "POST",
-      pfx,
-      passphrase: CERT_PASS,
-      rejectUnauthorized: process.env.NFSE_ALLOW_INSECURE_TLS === "true" ? false : true,
-      timeout: 15000,
-      headers: {
-        "Content-Type": "application/json",
-        "Content-Length": Buffer.byteLength(postJson)
-      }
-    }, (res) => {
-      let data = "";
-      res.on("data", chunk => data += chunk);
-      res.on("end", () => {
-        let json = null;
-        try { json = JSON.parse(data); } catch {}
-        let eventoXmlDecoded = null;
-        if (json?.eventoXmlGZipB64) {
-          try {
-            eventoXmlDecoded = zlib.gunzipSync(Buffer.from(json.eventoXmlGZipB64, "base64")).toString("utf-8");
-          } catch {}
-        }
-        const hasErros = Array.isArray(json?.erros) && json.erros.length > 0;
-        const isSuccess = (res.statusCode === 200 || res.statusCode === 201) && !hasErros;
-        resolve({
-          statusCode: res.statusCode,
-          success: isSuccess,
-          response: json,
-          eventoXmlDecoded,
-          raw: data,
-          error: hasErros
-            ? json.erros.map(e => `[${e.Codigo}] ${e.Descricao}${e.Complemento ? " - " + e.Complemento : ""}`).join(" | ")
-            : (!isSuccess ? `SEFIN respondeu HTTP ${res.statusCode}` : null)
-        });
-      });
-    });
-    req.on("error", reject);
-    req.on("timeout", () => {
-      req.destroy();
-      reject(new Error("Tempo limite excedido ao cancelar NFS-e na SEFIN Nacional."));
-    });
-    req.write(postJson);
-    req.end();
+  const res = await performMtlsHttpsRequest({
+    hostname,
+    reqPath: `/sefinnacional/nfse/${cleanChave}/eventos`,
+    method: "POST",
+    body: postJson,
+    pfx,
+    passphrase: CERT_PASS,
+    timeoutMs: DEFAULT_SEFIN_MTLS_TIMEOUT_MS,
+    timeoutErrorMessage: "Tempo limite excedido ao cancelar NFS-e na SEFIN Nacional.",
+    headers: {
+      "Content-Type": "application/json",
+      "Content-Length": Buffer.byteLength(postJson)
+    }
   });
+  const json = res.response;
+  let eventoXmlDecoded = null;
+  if (json?.eventoXmlGZipB64) {
+    try {
+      eventoXmlDecoded = zlib.gunzipSync(Buffer.from(json.eventoXmlGZipB64, "base64")).toString("utf-8");
+    } catch {}
+  }
+  const hasErros = Array.isArray(json?.erros) && json.erros.length > 0;
+  const isSuccess = (res.statusCode === 200 || res.statusCode === 201) && !hasErros;
+  return {
+    statusCode: res.statusCode,
+    success: isSuccess,
+    response: json,
+    eventoXmlDecoded,
+    raw: res.raw,
+    error: hasErros
+      ? json.erros.map(e => `[${e.Codigo}] ${e.Descricao}${e.Complemento ? " - " + e.Complemento : ""}`).join(" | ")
+      : (!isSuccess ? `SEFIN respondeu HTTP ${res.statusCode}` : null)
+  };
 }
 
 
