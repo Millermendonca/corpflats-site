@@ -279,6 +279,55 @@ function injectWebhookEventFallback(payloadObj, evt) {
   return copy;
 }
 
+function getChannexPayloadAttrs(obj) {
+  if (!obj || typeof obj !== "object") return {};
+  return obj?.data?.attributes || obj?.attributes || obj;
+}
+
+function hasChannexRoomsArray(obj) {
+  const attrs = getChannexPayloadAttrs(obj);
+  return Array.isArray(attrs?.rooms) && attrs.rooms.length > 0;
+}
+
+function hasUsableChannexRawMessage(obj) {
+  const attrs = getChannexPayloadAttrs(obj);
+  const candidates = [
+    attrs?.raw_message,
+    attrs?.meta?.raw_message,
+    Array.isArray(attrs?.rooms) ? attrs.rooms[0]?.raw_message : null
+  ];
+  return candidates.some((v) => {
+    if (!v) return false;
+    if (typeof v === "object") return Object.keys(v).length > 0;
+    const s = String(v).trim();
+    return s.length > 0 && !/^\*+$/.test(s);
+  });
+}
+
+function isChannexCancellationPayload(obj, evt = "") {
+  const evtLower = String(evt || "").toLowerCase().trim();
+  if (evtLower === "booking_cancellation") return true;
+  const attrs = getChannexPayloadAttrs(obj);
+  const st = String(attrs?.status || "").toLowerCase().trim();
+  return st === "cancelled" || st === "canceled";
+}
+
+function mergeChannexRevisionEnrichment(basePayload, fetchedPayload, evt = "") {
+  const sanitizedFetched = injectWebhookEventFallback(sanitizeCardDataInMemory(fetchedPayload), evt);
+  if (!basePayload || typeof basePayload !== "object") return sanitizedFetched;
+  const baseAttrs = getChannexPayloadAttrs(basePayload);
+  const fetchedAttrs = getChannexPayloadAttrs(sanitizedFetched);
+  if (
+    hasUsableChannexRawMessage(basePayload) &&
+    !hasUsableChannexRawMessage(sanitizedFetched) &&
+    fetchedAttrs &&
+    typeof fetchedAttrs === "object"
+  ) {
+    fetchedAttrs.raw_message = baseAttrs.raw_message;
+  }
+  return sanitizedFetched;
+}
+
 /**
  * Checks whether a Channex booking revision payload carries full booking details
  * (or cancellation identifiers sufficient to process without fetching the full revision).
@@ -599,17 +648,33 @@ export function createWbpCallbackRouter(options = {}) {
         });
       }
 
-      // If the webhook is a lightweight notification (send_data: false or non_acked_booking)
-      // without inline rooms/dates, fetch the revision by ID or trigger pollChannexFeed()
+      // If the webhook is a lightweight notification (send_data: false or non_acked_booking),
+      // lacks `rooms`, or omits `raw_message` (needed for Airbnb occupancy/pets before ACK masks it),
+      // fetch the full revision by ID BEFORE processing and BEFORE calling ackBookingRevision().
       let revisionPayload = injectWebhookEventFallback(rawInner, eventType);
       let hasFullDetails = hasChannexRevisionFullDetails(revisionPayload, eventType);
+      const isCancelWebhook = isChannexCancellationPayload(revisionPayload, eventType);
+      const needsRoomsFetch = !hasFullDetails || (!isCancelWebhook && !hasChannexRoomsArray(revisionPayload));
+      const needsRawMsgFetch =
+        !isCancelWebhook &&
+        !hasUsableChannexRawMessage(revisionPayload) &&
+        (process.env.NODE_ENV !== "test" ||
+          Boolean(options.channexClient && typeof options.channexClient.getBookingRevisionById === "function"));
 
-      if (!hasFullDetails && revisionId && (channexClient?.apiKey || chxCfg.apiKey)) {
+      if (
+        (needsRoomsFetch || needsRawMsgFetch) &&
+        revisionId &&
+        (channexClient?.apiKey || chxCfg.apiKey) &&
+        typeof channexClient?.getBookingRevisionById === "function"
+      ) {
         try {
           const revRes = await channexClient.getBookingRevisionById(revisionId);
           if (revRes?.data) {
-            revisionPayload = injectWebhookEventFallback(sanitizeCardDataInMemory(revRes.data), eventType);
-            hasFullDetails = hasChannexRevisionFullDetails(revisionPayload, eventType);
+            const enriched = mergeChannexRevisionEnrichment(revisionPayload, revRes.data, eventType);
+            if (!hasFullDetails || hasChannexRoomsArray(enriched) || hasUsableChannexRawMessage(enriched)) {
+              revisionPayload = enriched;
+              hasFullDetails = hasChannexRevisionFullDetails(revisionPayload, eventType);
+            }
           }
         } catch (fetchErr) {
           console.warn("[Channex Webhook] Falha ao buscar revision completa:", fetchErr.message);
@@ -1144,7 +1209,27 @@ export class WbpBackgroundWorker {
         const claim = await this.storage.claimForProcessing(idempotencyKey, payloadId, orderId);
         if (claim.shouldProcess) {
           try {
-            const processResult = await processIncomingOTA(sanitized, {
+            let feedPayloadToProcess = sanitized;
+            const shouldEnrichFeedRevision =
+              !isChannexCancellationPayload(sanitized) &&
+              !hasUsableChannexRawMessage(sanitized) &&
+              typeof this.channexClient?.getBookingRevisionById === "function" &&
+              (process.env.NODE_ENV !== "test" || options.enrichMissingRawMessage === true);
+            if (shouldEnrichFeedRevision) {
+              try {
+                const fullRevRes = await this.channexClient.getBookingRevisionById(revisionId, reqOpts);
+                if (fullRevRes?.data) {
+                  const enrichedFeed = mergeChannexRevisionEnrichment(sanitized, fullRevRes.data);
+                  if (hasChannexRoomsArray(enrichedFeed) || hasUsableChannexRawMessage(enrichedFeed)) {
+                    feedPayloadToProcess = enrichedFeed;
+                  }
+                }
+              } catch (enrichErr) {
+                console.warn(`[Channex Feed] Aviso ao enriquecer revisão ${revisionId} com raw_message:`, enrichErr?.message || enrichErr);
+              }
+            }
+
+            const processResult = await processIncomingOTA(feedPayloadToProcess, {
               db: this.db,
               storage: this.storage,
               alertsManager: this.alertsManager,
@@ -1293,17 +1378,23 @@ export class WbpBackgroundWorker {
                       ""
                   ).trim();
 
+                const isCancelRec = isChannexCancellationPayload(recoveryPayload, chxEvt);
+                const needsRecFetch =
+                  !hasChannexRevisionFullDetails(recoveryPayload, chxEvt) ||
+                  (!isCancelRec && !hasChannexRoomsArray(recoveryPayload)) ||
+                  (!isCancelRec && !hasUsableChannexRawMessage(recoveryPayload) && process.env.NODE_ENV !== "test");
                 if (
-                  !hasChannexRevisionFullDetails(recoveryPayload, chxEvt) &&
+                  needsRecFetch &&
                   effectiveRevId &&
-                  hasChannexApiKey
+                  hasChannexApiKey &&
+                  typeof this.channexClient?.getBookingRevisionById === "function"
                 ) {
                   const revRes = await this.channexClient.getBookingRevisionById(effectiveRevId);
                   if (revRes?.data) {
-                    recoveryPayload = injectWebhookEventFallback(
-                      sanitizeCardDataInMemory(revRes.data),
-                      chxEvt
-                    );
+                    const enrichedRec = mergeChannexRevisionEnrichment(recoveryPayload, revRes.data, chxEvt);
+                    if (!hasChannexRevisionFullDetails(recoveryPayload, chxEvt) || hasChannexRoomsArray(enrichedRec) || hasUsableChannexRawMessage(enrichedRec)) {
+                      recoveryPayload = enrichedRec;
+                    }
                   }
                 }
               }

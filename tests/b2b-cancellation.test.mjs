@@ -28,6 +28,7 @@ import {
   matchReservationForCancellation,
   formatCancellationManagerAlert,
   formatBlockedCancellationAlert,
+  formatPendingApprovalCancellationAlert,
   executeAutonomousB2bCancellation
 } from '../artifacts/api-server/b2b-cancellation-service.mjs';
 
@@ -674,6 +675,139 @@ describe('M3: Cancelamento Autônomo B2B & Notificação ao Gestor', () => {
       assert.equal(res.cancelled, true);
       assert.equal(db.reservations.find(r => r.id === 101).status, 'cancelada');
       assert.equal(db.reservations.find(r => r.id === 999).status, 'cancelada');
+    });
+
+    it('6.5 Solicitação de Cancelamento Pendente de Aprovação (caso real RES-114-B2B-25708406): NÃO cancela, preserva governança/café e alerta gestor', async () => {
+      const db = createMockDatabase();
+      db.reservations.push({
+        id: 1245,
+        code: 'RES-114-B2B-25708406',
+        b2bReservationNumber: '25708406',
+        b2bLocatorRloc: '25708406',
+        flatId: 2,
+        flatNumber: '114',
+        guestName: 'Luis Silva',
+        checkinDate: '2026-12-21',
+        checkoutDate: '2026-12-23',
+        status: 'confirmada',
+        channel: 'b2b',
+        agencyName: 'COSTA BRAVA',
+        companyName: 'COSTA BRAVA VIAGENS E EVENTOS',
+        totalAmount: 626,
+        auditLogs: []
+      });
+
+      const pendingApprovalEmail = {
+        id: 'zoho_1797861890211162601',
+        from: 'noreply@b2breservas.com.br',
+        subject: 'Solicitação de Cancelamento de Reserva',
+        html: `
+          <div>
+            <p><b>Prezado HOTEL CORPFLATS,</b></p>
+            <p>Gostaria de solicitar o cancelamento da minha reserva com os seguintes detalhes:</p>
+            <ul>
+              <li><b>Número da Reserva:</b> 25708406</li>
+              <li><b>Nome do Hóspede:</b> LUIS SILVA</li>
+              <li><b>Data de Check-in:</b> 21/12/2026</li>
+              <li><b>Data de Check-out:</b> 23/12/2026</li>
+            </ul>
+            <p><b>Observação do Hóspede:</b></p>
+            <ul><li>Bom dia, Seria possível cancelar essa reserva sem a cobrança de no-show?</li></ul>
+            <p>Por favor, aceite ou recuse esta solicitação clicando no link abaixo:<br>
+            <a href="https://hub-homolog.b2breservas.com.br/">https://hub-homolog.b2breservas.com.br</a></p>
+          </div>
+        `
+      };
+
+      // 1. Intent deve classificar como requiresApproval e NÃO isCancellation
+      const intent = detectB2bEmailIntent(pendingApprovalEmail);
+      assert.equal(intent.isCancellation, false);
+      assert.equal(intent.requiresApproval, true);
+      assert.equal(intent.isCancellationRequestPendingApproval, true);
+      assert.equal(intent.isVoucher, false);
+
+      // 2. Mesmo com snippet truncado do Zoho (antes da observação e do link), deve continuar como requiresApproval
+      const truncatedSnippetIntent = detectB2bEmailIntent({
+        from: 'noreply@b2breservas.com.br',
+        subject: 'Solicitação de Cancelamento de Reserva',
+        text: 'Prezado HOTEL CORPFLATS, Gostaria de solicitar o cancelamento da minha reserva com os seguintes detalhes: Número da Reserva: 25708406 Nome do Hóspede: LUIS SILVA Data de Check-in: 21/12/2026 Data de Check-out: 23/12/2026 Obser'
+      });
+      assert.equal(truncatedSnippetIntent.isCancellation, false);
+      assert.equal(truncatedSnippetIntent.requiresApproval, true);
+
+      // 3. Pedido livre de agência perguntando por isenção de no-show/multa também exige aprovação
+      const agencyWaiverIntent = detectB2bEmailIntent({
+        from: 'ksb.viagens@costabrava.com.br',
+        subject: 'Reserva 25708406 - Luis Silva',
+        text: 'Bom dia! Seria possível cancelar a reserva 25708406 sem cobrança de no-show?'
+      });
+      assert.equal(agencyWaiverIntent.isCancellation, false);
+      assert.equal(agencyWaiverIntent.requiresApproval, true);
+
+      // 4. Cancelamento já confirmado pela B2B continua sendo cancelamento autônomo normal
+      const realConfirmedB2bCancel = detectB2bEmailIntent({
+        from: 'noreply@b2breservas.com.br',
+        subject: 'Cancelamento da Reserva: 25252966 - Check-in: 17/11/2026',
+        text: 'Reserva 25252966 cancelada em 16/11/2026 10:52 Agência: COPASTUR Garante NO SHOW: SIM'
+      });
+      assert.equal(realConfirmedB2bCancel.isCancellation, true);
+      assert.equal(realConfirmedB2bCancel.requiresApproval, false);
+
+      // 5. Execução deve preservar a reserva intocada e disparar alerta WhatsApp ao gestor com observação e link
+      const sentAlerts = [];
+      const execRes = await executeAutonomousB2bCancellation(db, pendingApprovalEmail, {
+        sendZapiMessage: async (phone, msg, opts) => {
+          sentAlerts.push({ phone, msg, opts });
+          return { success: true };
+        }
+      });
+
+      assert.equal(execRes.cancelled, false);
+      assert.equal(execRes.requiresApproval, true);
+      assert.equal(execRes.blockedReason, 'CANCELLATION_APPROVAL_REQUIRED');
+      assert.equal(execRes.reservationCode, 'RES-114-B2B-25708406');
+      assert.equal(execRes.alertSent, true);
+
+      const res1245 = db.reservations.find(r => r.id === 1245);
+      assert.equal(res1245.status, 'confirmada', 'Reserva NUNCA pode ser cancelada automaticamente em solicitação pendente');
+      assert.equal(db.deletedB2bSeeds.includes('25708406'), false, 'Não deve registrar seed deletada');
+      assert.equal(res1245.auditLogs[0].action, 'cancellation_request_pending_approval');
+
+      assert.equal(sentAlerts.length, 1);
+      assert.equal(sentAlerts[0].phone, '5522998505276');
+      assert.ok(sentAlerts[0].msg.includes('AGUARDANDO SUA DECISÃO'));
+      assert.ok(sentAlerts[0].msg.includes('NÃO foi cancelada automaticamente'));
+      assert.ok(sentAlerts[0].msg.includes('sem a cobrança de no-show'));
+      assert.ok(sentAlerts[0].msg.includes('https://hub-homolog.b2breservas.com.br'));
+
+      // 6. Idempotência: reprocessar o mesmo e-mail não reenvia alerta duplicado
+      const dupRes = await executeAutonomousB2bCancellation(db, pendingApprovalEmail, {
+        sendZapiMessage: async (phone, msg, opts) => {
+          sentAlerts.push({ phone, msg, opts });
+          return { success: true };
+        }
+      });
+      assert.equal(dupRes.cancelled, false);
+      assert.equal(dupRes.alreadyAlerted, true);
+      assert.equal(sentAlerts.length, 1, 'Não deve enviar alerta duplicado');
+
+      // 7. Webhook Zoho com solicitação pendente não cancela e sinaliza directCancelApprovalPending
+      const webhookDb = createMockDatabase();
+      webhookDb.reservations.push({
+        ...res1245,
+        auditLogs: []
+      });
+      const whRes = await handleZohoIncomingWebhook(webhookDb, () => {}, {
+        messageId: '1797861890211162601',
+        subject: pendingApprovalEmail.subject,
+        fromAddress: pendingApprovalEmail.from,
+        content: pendingApprovalEmail.html
+      });
+      assert.equal(whRes.ok, true);
+      assert.equal(whRes.directCancelled, false);
+      assert.equal(whRes.directCancelApprovalPending, true);
+      assert.equal(whRes.directCancelApprovalReservation, 'RES-114-B2B-25708406');
+      assert.equal(webhookDb.reservations.find(r => r.id === 1245).status, 'confirmada');
     });
 
   });

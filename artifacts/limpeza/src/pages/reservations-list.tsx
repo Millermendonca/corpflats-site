@@ -74,6 +74,7 @@ export default function ReservationsListPage() {
   const [location, setLocation] = useLocation();
   const { toast } = useToast();
   const { data: currentUser } = useGetMe();
+  const isAdmin = currentUser?.role === "admin" || currentUser?.role === "dev";
   const { data: settings } = useGetSettings();
   const { activeQuickMessages, dispatchQuickMessage } = useQuickMessages();
   const canBroadcast = Boolean(
@@ -385,7 +386,9 @@ export default function ReservationsListPage() {
 
     for (const r of allRows) {
       const isCancExp =
-        r.canonicalStatus === "cancelada" || r.canonicalStatus === "expirada";
+        r.canonicalStatus === "cancelada" ||
+        r.canonicalStatus === "expirada" ||
+        r.canonicalStatus === "no_show";
       if (isCancExp) {
         cancelled_expired++;
         continue;
@@ -430,6 +433,7 @@ export default function ReservationsListPage() {
           r.checkinDate !== todayStr ||
           r.canonicalStatus === "cancelada" ||
           r.canonicalStatus === "expirada" ||
+          r.canonicalStatus === "no_show" ||
           r.canonicalStatus === "checked_out"
         ) {
           return false;
@@ -440,7 +444,8 @@ export default function ReservationsListPage() {
         if (
           r.checkoutDate !== todayStr ||
           r.canonicalStatus === "cancelada" ||
-          r.canonicalStatus === "expirada"
+          r.canonicalStatus === "expirada" ||
+          r.canonicalStatus === "no_show"
         ) {
           return false;
         }
@@ -451,7 +456,8 @@ export default function ReservationsListPage() {
       } else if (filters.tab === "cancelled_expired") {
         if (
           r.canonicalStatus !== "cancelada" &&
-          r.canonicalStatus !== "expirada"
+          r.canonicalStatus !== "expirada" &&
+          r.canonicalStatus !== "no_show"
         ) {
           return false;
         }
@@ -514,6 +520,7 @@ export default function ReservationsListPage() {
         (r.fnrhCompleted ||
           r.canonicalStatus === "cancelada" ||
           r.canonicalStatus === "expirada" ||
+          r.canonicalStatus === "no_show" ||
           r.canonicalStatus === "checked_out")
       ) {
         return false;
@@ -894,6 +901,66 @@ export default function ReservationsListPage() {
     }
   };
 
+  const handleMarkNoShow = async (row: UnifiedReservationRow) => {
+    const confirmed = window.confirm(
+      `Confirmar NO-SHOW para a reserva ${row.code} (${row.guestName} • Flat ${row.flatNumber || "-"})?\n\n• O valor financeiro/retenção será preservado na reserva.\n• Pendências de limpeza e cafés futuros desta reserva serão cancelados.`
+    );
+    if (!confirmed) return;
+    const res = await fetch(
+      `/api/pms/reservations/${encodeURIComponent(String(row.id || row.code))}/no-show`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ source: "Lista Geral de Reservas" }),
+      }
+    );
+    const json = await res.json().catch(() => ({}));
+    if (res.ok) {
+      toast({
+        title: "🚫 No-Show registrado!",
+        description: json.message || `Reserva ${row.code} marcada como No-Show.`,
+      });
+      await fetchCentralData(false);
+    } else {
+      toast({
+        title: "Erro ao marcar No-Show",
+        description: json.error || "Tente novamente.",
+        variant: "destructive",
+      });
+    }
+  };
+
+  const handleUndoNoShow = async (row: UnifiedReservationRow) => {
+    const confirmed = window.confirm(
+      `Desfazer a marcação de NO-SHOW da reserva ${row.code} (${row.guestName})?`
+    );
+    if (!confirmed) return;
+    const res = await fetch(
+      `/api/pms/reservations/${encodeURIComponent(String(row.id || row.code))}/undo-no-show`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ source: "Lista Geral de Reservas" }),
+      }
+    );
+    const json = await res.json().catch(() => ({}));
+    if (res.ok) {
+      toast({
+        title: "↩️ No-Show desfeito!",
+        description: json.message || `Reserva ${row.code} restaurada com sucesso.`,
+      });
+      await fetchCentralData(false);
+    } else {
+      toast({
+        title: "Erro ao desfazer No-Show",
+        description: json.error || "Tente novamente.",
+        variant: "destructive",
+      });
+    }
+  };
+
   // Junção / Desvinculação de Pacotes Multi-Flat
   const rawReservationsForMerge = useMemo(
     () =>
@@ -918,7 +985,7 @@ export default function ReservationsListPage() {
         selectedUids.has(r.uid) &&
         r.sourceType === "pms" &&
         !r.isRoomMoveHistoricalSegment &&
-        !["cancelada", "expirada", "quarantine"].includes(r.canonicalStatus)
+        !["cancelada", "expirada", "no_show", "quarantine"].includes(r.canonicalStatus)
     );
     const ids = Array.from(
       new Set(chosen.map((r) => Number(r.id)).filter((n) => Number.isFinite(n) && n > 0))
@@ -945,7 +1012,7 @@ export default function ReservationsListPage() {
             r.sourceType === "pms" &&
             r.packageCode === row.packageCode &&
             !r.isRoomMoveHistoricalSegment &&
-            !["cancelada", "expirada", "quarantine"].includes(r.canonicalStatus)
+            !["cancelada", "expirada", "no_show", "quarantine"].includes(r.canonicalStatus)
         )
         .map((r) => Number(r.id))
         .filter((n) => Number.isFinite(n) && n > 0);
@@ -1353,6 +1420,8 @@ export default function ReservationsListPage() {
             onQuickCheckin={handleQuickCheckin}
             onQuickCheckout={handleQuickCheckout}
             onUndoCheckout={handleUndoCheckout}
+            onMarkNoShow={isAdmin ? handleMarkNoShow : undefined}
+            onUndoNoShow={isAdmin ? handleUndoNoShow : undefined}
             onLocateInMap={handleLocateInMap}
             onOpenInternalChat={handleOpenInternalChat}
             onOpenExternalWa={handleOpenExternalWa}
@@ -1445,6 +1514,8 @@ export default function ReservationsListPage() {
         onQuickCheckin={handleQuickCheckin}
         onQuickCheckout={handleQuickCheckout}
         onUndoCheckout={handleUndoCheckout}
+        onMarkNoShow={isAdmin ? handleMarkNoShow : undefined}
+        onUndoNoShow={isAdmin ? handleUndoNoShow : undefined}
         onLocateInMap={handleLocateInMap}
         onOpenInternalChat={handleOpenInternalChat}
         onTriggerQuickMessage={(row, qm) => setConfirmingQuickMsg({ row, qm })}

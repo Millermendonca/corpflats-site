@@ -2625,11 +2625,15 @@ const recentBotSentMessages = new Map(); // key: phone_normalizedText, val: time
 const recentBotMessageIds = new Set();
 const confirmedZapiDeliveryByMsgId = new Map(); // key: messageId, val: timestamp
 const confirmedZapiDeliveryByPhoneTail = new Map(); // key: last8Digits, val: Array<{ ts, textPrefix, messageId }>
+const serverSentZapiDeliveryByMsgId = new Map(); // key: messageId, val: timestamp (mensagem saiu da fila interna da Z-API com status SENT/DeliveryCallback)
+const recentZapiOutboundWebhookByPhoneTail = new Map(); // key: last8Digits, val: Array<{ ts, messageId, status }>
+const recentZapiDocumentDispatchByPhoneTail = new Map(); // key: last8Digits, val: Array<{ sentAtMs, messageIds }>
 const failedZapiDeliveryByMsgId = new Map(); // key: messageId, val: { ts, status }
 const buttonsUnsupportedByPhoneTail = new Map(); // key: last8Digits, val: timestamp (contatos Meta Cloud API / WhatsApp que descartam /send-button-actions)
 const richLinkUnsupportedByPhoneTail = new Map(); // key: last8Digits, val: timestamp (contatos que descartam /send-link LARGE e exigem /send-text puro)
 let lastZapiWebhookActivityAt = 0;
 let lastZapiOutboundAckAt = 0;
+let lastZapiDocumentDispatchAt = 0;
 let globalSaveDatabaseFn = null;
 
 export function markPhoneRichLinkUnsupported(db = null, phone = "", timestampIso = new Date().toISOString()) {
@@ -2784,6 +2788,123 @@ export function isZapiDeliveryExplicitlyFailed(messageIdOrIds = "") {
     if (cleanId && failedZapiDeliveryByMsgId.has(cleanId)) {
       return true;
     }
+  }
+  return false;
+}
+
+export function recordZapiServerSentAck({ messageId = "", phone = "", timestamp = Date.now(), status = "SENT" } = {}) {
+  const now = Number(timestamp) || Date.now();
+  const cleanId = String(messageId || "").trim();
+  if (cleanId && !cleanId.startsWith("msg_") && !cleanId.startsWith("mock_") && cleanId !== "ok") {
+    serverSentZapiDeliveryByMsgId.set(cleanId, now);
+    if (serverSentZapiDeliveryByMsgId.size > 600) {
+      for (const [k, ts] of serverSentZapiDeliveryByMsgId.entries()) {
+        if (now - ts > 10 * 60 * 1000) serverSentZapiDeliveryByMsgId.delete(k);
+      }
+    }
+  }
+  const tail8 = String(phone || "").replace(/\D/g, "").slice(-8);
+  if (tail8.length === 8) {
+    const arr = recentZapiOutboundWebhookByPhoneTail.get(tail8) || [];
+    arr.push({ ts: now, messageId: cleanId, status: String(status || "SENT").toUpperCase() });
+    const pruned = arr.filter(item => (now - item.ts) <= 10 * 60 * 1000).slice(-25);
+    recentZapiOutboundWebhookByPhoneTail.set(tail8, pruned);
+    if (recentZapiOutboundWebhookByPhoneTail.size > 300) {
+      for (const [k, list] of recentZapiOutboundWebhookByPhoneTail.entries()) {
+        if (!list.length || (now - list[list.length - 1].ts) > 10 * 60 * 1000) {
+          recentZapiOutboundWebhookByPhoneTail.delete(k);
+        }
+      }
+    }
+  }
+}
+
+export function hasZapiServerSentAck(messageIdOrIds = "") {
+  const list = Array.isArray(messageIdOrIds) ? messageIdOrIds : [messageIdOrIds];
+  for (const raw of list) {
+    const cleanId = String(raw || "").trim();
+    if (cleanId && (serverSentZapiDeliveryByMsgId.has(cleanId) || confirmedZapiDeliveryByMsgId.has(cleanId))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function recordZapiDocumentDispatch({ phone = "", messageIds = [], timestamp = Date.now() } = {}) {
+  const now = Number(timestamp) || Date.now();
+  if (now > lastZapiDocumentDispatchAt) {
+    lastZapiDocumentDispatchAt = now;
+  }
+  const tail8 = String(phone || "").replace(/\D/g, "").slice(-8);
+  if (tail8.length !== 8) return;
+  const cleanIds = Array.from(
+    new Set(
+      (Array.isArray(messageIds) ? messageIds : [messageIds])
+        .map(v => String(v || "").trim())
+        .filter(v => v && v !== "ok" && !v.startsWith("msg_") && !v.startsWith("mock_") && !v.startsWith("doc_"))
+    )
+  );
+  const arr = recentZapiDocumentDispatchByPhoneTail.get(tail8) || [];
+  arr.push({ sentAtMs: now, messageIds: cleanIds });
+  const pruned = arr.filter(item => (now - item.sentAtMs) <= 5 * 60 * 1000).slice(-10);
+  recentZapiDocumentDispatchByPhoneTail.set(tail8, pruned);
+  if (recentZapiDocumentDispatchByPhoneTail.size > 200) {
+    for (const [k, list] of recentZapiDocumentDispatchByPhoneTail.entries()) {
+      if (!list.length || (now - list[list.length - 1].sentAtMs) > 5 * 60 * 1000) {
+        recentZapiDocumentDispatchByPhoneTail.delete(k);
+      }
+    }
+  }
+}
+
+function hasPendingPriorHeavyDocumentForPhone(phone = "", beforeMs = Date.now(), nowMs = Date.now(), windowMs = 90000, recentFinishGraceMs = 25000) {
+  const tail8 = String(phone || "").replace(/\D/g, "").slice(-8);
+  if (tail8.length !== 8) return false;
+  const docs = recentZapiDocumentDispatchByPhoneTail.get(tail8) || [];
+  for (const doc of docs) {
+    if (!doc || !doc.sentAtMs) continue;
+    // Considera documentos despachados ANTES (ou simultaneamente) da mensagem monitorada, dentro da janela de fila
+    if (doc.sentAtMs > beforeMs + 2000) continue;
+    if ((beforeMs - doc.sentAtMs) > windowMs) continue;
+    if ((nowMs - doc.sentAtMs) > windowMs + 60000) continue;
+    const ids = Array.isArray(doc.messageIds) ? doc.messageIds : [];
+    if (ids.length === 0) {
+      return (nowMs - doc.sentAtMs) <= windowMs;
+    }
+    let finishedAtMs = 0;
+    for (const id of ids) {
+      const cTs = confirmedZapiDeliveryByMsgId.get(id) || 0;
+      const sTs = serverSentZapiDeliveryByMsgId.get(id) || 0;
+      const t = Math.max(cTs, sTs);
+      if (t > finishedAtMs) finishedAtMs = t;
+    }
+    // Se o PDF ainda não saiu da fila da Z-API, ou acabou de sair há poucos segundos, a mensagem enfileirada logo atrás ainda está sendo drenada
+    if (!finishedAtMs || (nowMs - finishedAtMs) <= recentFinishGraceMs) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasLaterZapiOutboundActivityForPhone(phone = "", sinceMs = 0, excludeIds = []) {
+  const tail8 = String(phone || "").replace(/\D/g, "").slice(-8);
+  if (tail8.length !== 8 || !sinceMs) return false;
+  const excludeSet = new Set(
+    (Array.isArray(excludeIds) ? excludeIds : [excludeIds])
+      .map(v => String(v || "").trim())
+      .filter(Boolean)
+  );
+  const webhookEntries = recentZapiOutboundWebhookByPhoneTail.get(tail8) || [];
+  for (const e of webhookEntries) {
+    if (!e || e.ts < sinceMs) continue;
+    if (e.messageId && excludeSet.has(e.messageId)) continue;
+    return true;
+  }
+  const confirmedEntries = confirmedZapiDeliveryByPhoneTail.get(tail8) || [];
+  for (const e of confirmedEntries) {
+    if (!e || e.ts < sinceMs) continue;
+    if (e.messageId && excludeSet.has(e.messageId)) continue;
+    return true;
   }
   return false;
 }
@@ -2959,14 +3080,15 @@ function syncWhatsappHistoryDeliveryStatus(db, { ids = [], targetStatus = null, 
   const deliveryRank = { failed: 0, pending_ack: 1, sent: 2, rescued_pending_ack: 2, delivered: 3, read: 4 };
   let updated = 0;
 
-  for (let i = db.whatsappHistory.length - 1; i >= Math.max(0, db.whatsappHistory.length - 300); i--) {
+  for (let i = db.whatsappHistory.length - 1; i >= 0; i--) {
     const h = db.whatsappHistory[i];
     if (!h) continue;
     const hIds = [
       String(h.messageId || "").trim(),
       String(h.zaapId || "").trim(),
       String(h.fallbackMessageId || "").trim(),
-      String(h.watchdogFallbackMessageId || "").trim()
+      String(h.watchdogFallbackMessageId || "").trim(),
+      String(h.watchdogHeaderlessRetryMessageId || "").trim()
     ];
     if (!hIds.some(mid => mid && cleanIdSet.has(mid))) continue;
 
@@ -3145,6 +3267,13 @@ export function recordZapiWebhookDeliveryOrStatus(body, db = null, saveDatabase 
 
   if (isOnlyServerSentOrDispatchAck) {
     markZapiOutboundAckAlive(now, db);
+    if (ids.length > 0) {
+      for (const msgId of ids) {
+        recordZapiServerSentAck({ messageId: msgId, phone, timestamp: now, status: rawStatus || "SENT" });
+      }
+    } else if (phone) {
+      recordZapiServerSentAck({ messageId: "", phone, timestamp: now, status: rawStatus || "SENT" });
+    }
     const histSentUpdates = syncWhatsappHistoryDeliveryStatus(db, { ids, targetStatus: "sent", rawStatus: rawStatus || "SENT", nowIso });
     if (histSentUpdates > 0 && typeof saveDatabase === "function") {
       scheduleCoalescedZapiStatusSave(saveDatabase);
@@ -3156,10 +3285,12 @@ export function recordZapiWebhookDeliveryOrStatus(body, db = null, saveDatabase 
   if (ids.length > 0) {
     for (const msgId of ids) {
       failedZapiDeliveryByMsgId.delete(msgId);
+      recordZapiServerSentAck({ messageId: msgId, phone, timestamp: now, status: rawStatus || "RECEIVED" });
       recordZapiDeliveryConfirmation({ messageId: msgId, phone, text: candidateText, timestamp: now });
       confirmed = true;
     }
   } else if (phone || candidateText) {
+    recordZapiServerSentAck({ messageId: "", phone, timestamp: now, status: rawStatus || "RECEIVED" });
     recordZapiDeliveryConfirmation({ messageId: "", phone, text: candidateText, timestamp: now });
     confirmed = true;
   }
@@ -3284,10 +3415,14 @@ export function recordZapiWebhookDeliveryOrStatus(body, db = null, saveDatabase 
 export function clearZapiDeliveryWatchdogStateForTest(db = null) {
   confirmedZapiDeliveryByMsgId.clear();
   confirmedZapiDeliveryByPhoneTail.clear();
+  serverSentZapiDeliveryByMsgId.clear();
+  recentZapiOutboundWebhookByPhoneTail.clear();
+  recentZapiDocumentDispatchByPhoneTail.clear();
   failedZapiDeliveryByMsgId.clear();
   buttonsUnsupportedByPhoneTail.clear();
   richLinkUnsupportedByPhoneTail.clear();
   outboundMsgIndexById.clear();
+  lastZapiDocumentDispatchAt = 0;
   if (zapiStatusSaveTimer) {
     clearTimeout(zapiStatusSaveTimer);
     zapiStatusSaveTimer = null;
@@ -8954,11 +9089,20 @@ export async function sendZapiDocument(config, {
 
     if (res.ok && (data.zaapId || data.id || data.messageId || data.value)) {
       const msgId = data.zaapId || data.id || data.messageId || `doc_${Date.now()}`;
+      const docCandidateIds = Array.from(
+        new Set(
+          [data.messageId, data.id, data.zaapId]
+            .map(v => String(v || "").trim())
+            .filter(v => v && v !== "ok" && !v.startsWith("msg_") && !v.startsWith("mock_"))
+        )
+      );
       console.log(`[Z-API ✓] Documento ${fileName} entregue para ${targetPhone}. ID: ${msgId}`);
       recordBotSentMessage({ messageId: msgId, phone: targetPhone, text: finalCaption || fileName });
+      recordZapiDocumentDispatch({ phone: targetPhone, messageIds: docCandidateIds, timestamp: Date.now() });
       return {
         success: true,
         messageId: msgId,
+        zaapId: data.zaapId || null,
         fileName,
         phone: targetPhone,
         originalPhone: cleanPhone,
@@ -11046,7 +11190,7 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
             }
           };
 
-          const watchdogTimer = setTimeout(async () => {
+          const runWatchdogCheck = async (deferAttempt = 0) => {
             try {
               const liveDb = activeDb || (typeof globalDbGetter === "function" ? globalDbGetter() : null);
               if (
@@ -11072,6 +11216,38 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
               if (!webhookAlive) {
                 console.log(`[Z-API Delivery Watchdog ℹ️] Card ${resolvedBtnMsgId} (${triggerEvent || "auto"}) para ${targetPhone} sem ACK após ${watchdogDelayMs}ms, mas sem atividade recente de callback outbound; ignorando reenvio automático para evitar duplicatas.`);
                 return;
+              }
+
+              // Proteção contra fila congestionada da Z-API (ex.: PDF de 2MB do Manual do Hóspede enviado logo antes):
+              // Se o card ainda NEM recebeu ACK 'SENT' do servidor da Z-API (ou seja, ainda nem saiu da fila interna da Z-API)
+              // e há documento pesado recente na fila para este número (ou em produção nenhum envio posterior saiu ainda),
+              // adia o watchdog 1 vez antes de reenviar para evitar envio duplicado do mesmo card.
+              if (!explicitlyFailed && deferAttempt === 0) {
+                const nowCheckMs = Date.now();
+                const hasSentAck = hasZapiServerSentAck(trackedBtnIds);
+                const docWindowMs = hasCustomWatchdogDelay ? Math.max(500, watchdogDelayMs * 6) : 90000;
+                const docFinishGraceMs = hasCustomWatchdogDelay ? Math.max(20, Math.round(watchdogDelayMs * 0.6)) : 25000;
+                const priorDocBusy = hasPendingPriorHeavyDocumentForPhone(
+                  targetPhone,
+                  buttonSentAtMs,
+                  nowCheckMs,
+                  docWindowMs,
+                  docFinishGraceMs
+                );
+                const laterPhoneAck = hasLaterZapiOutboundActivityForPhone(targetPhone, buttonSentAtMs, trackedBtnIds);
+                if (!hasSentAck && (priorDocBusy || (!hasCustomWatchdogDelay && !laterPhoneAck))) {
+                  const deferMs = hasCustomWatchdogDelay
+                    ? Math.max(25, watchdogDelayMs)
+                    : (priorDocBusy ? 60000 : 45000);
+                  console.log(`[Z-API Delivery Watchdog ⏳] Card (${trackedBtnIds.join("/")}) para ${targetPhone} (${triggerEvent || "auto"}) ainda sem SENT da Z-API (${priorDocBusy ? "documento pesado recente na fila" : "fila Z-API lenta"}) — adiando reenvio em ${deferMs}ms para evitar duplicata.`);
+                  const deferredTimer = setTimeout(() => {
+                    runWatchdogCheck(deferAttempt + 1);
+                  }, deferMs);
+                  if (typeof deferredTimer?.unref === "function") {
+                    deferredTimer.unref();
+                  }
+                  return;
+                }
               }
 
               await runSerializedForZapiPhone(targetPhone, realInstanceConfigured, async () => {
@@ -11117,6 +11293,18 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
                         if (!trackedBtnIds.includes(rid)) trackedBtnIds.push(rid);
                         recordBotSentMessage({ messageId: rid, phone: targetPhone, text: effectiveButtonBodyText });
                       }
+                      const primaryRetryId = retryIds[0] || null;
+                      const retryIso = new Date().toISOString();
+                      if (primaryRetryId && liveDb && Array.isArray(liveDb.whatsappHistory)) {
+                        const trackedSetStage1 = new Set(trackedBtnIds);
+                        const histEntry1 = [...liveDb.whatsappHistory].reverse().find(
+                          h => h && (trackedSetStage1.has(String(h.messageId || "")) || trackedSetStage1.has(String(h.zaapId || "")))
+                        );
+                        if (histEntry1) {
+                          histEntry1.watchdogHeaderlessRetryMessageId = primaryRetryId;
+                          histEntry1.watchdogHeaderlessRetryAt = retryIso;
+                        }
+                      }
                       const stage2Timer = setTimeout(async () => {
                         try {
                           const liveDb2 = activeDb || (typeof globalDbGetter === "function" ? globalDbGetter() : null);
@@ -11155,6 +11343,10 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
             } catch (wdErr) {
               console.warn(`[Z-API Delivery Watchdog] Erro inesperado:`, wdErr?.message || wdErr);
             }
+          };
+
+          const watchdogTimer = setTimeout(() => {
+            runWatchdogCheck(0);
           }, watchdogDelayMs);
 
           if (typeof watchdogTimer?.unref === "function") {
@@ -11467,6 +11659,43 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
                 isPhoneButtonsUnsupportedRecently(liveDbOtp, targetPhone)
               );
               if (!otpWebhookAlive) return;
+
+              // Nunca reenviar código PIX puro se a reserva/extensão vinculada já foi paga, confirmada ou cancelada/expirada
+              const isPixChargeAlreadySettled = Boolean(
+                liveDbOtp &&
+                Array.isArray(liveDbOtp.reservations) &&
+                liveDbOtp.reservations.some(r => {
+                  if (!r) return false;
+                  if (r.pixCopiaECola && String(r.pixCopiaECola).trim() === pixCodeToCopy) {
+                    const st = String(r.status || "").toLowerCase();
+                    const pst = String(r.paymentStatus || "").toLowerCase();
+                    if (
+                      pst === "pago_total" ||
+                      pst === "pago" ||
+                      st === "confirmada" ||
+                      st === "checkin" ||
+                      st === "in_house" ||
+                      st === "checkout" ||
+                      st === "cancelada" ||
+                      st === "cancelled" ||
+                      st === "expirada"
+                    ) {
+                      return true;
+                    }
+                  }
+                  if (r.pendingStayExtension?.pixCopiaECola && String(r.pendingStayExtension.pixCopiaECola).trim() === pixCodeToCopy) {
+                    const extSt = String(r.pendingStayExtension.status || "").toLowerCase();
+                    if (extSt === "paid" || extSt === "confirmed" || extSt === "cancelled" || extSt === "expired") {
+                      return true;
+                    }
+                  }
+                  return false;
+                })
+              );
+              if (isPixChargeAlreadySettled) {
+                console.log(`[Z-API PIX Companion Watchdog ℹ️] Cobrança PIX para ${targetPhone} já foi liquidada/cancelada antes do watchdog — cancelando reenvio de PIX puro.`);
+                return;
+              }
 
               await runSerializedForZapiPhone(targetPhone, realInstanceConfigured, async () => {
                 if (
@@ -12692,10 +12921,29 @@ export async function handleConnectionEvent({ db, saveDatabase, createNotificati
 export function getBrasiliaNow() {
   const offset = Number(global.__simulatedTimeOffsetMs || 0);
   const d = new Date(Date.now() + offset);
+  let date = "";
+  let timeStr = "";
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/Sao_Paulo",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false
+    }).formatToParts(d);
+    const pv = (t) => parts.find(p => p.type === t)?.value || "00";
+    const hh = String(Number(pv("hour")) % 24).padStart(2, "0");
+    date = `${pv("year")}-${pv("month")}-${pv("day")}`;
+    timeStr = `${hh}:${pv("minute")}`;
+  } catch {
+    const brlFallback = new Date(d.getTime() - 3 * 3600000);
+    date = brlFallback.toISOString().split("T")[0];
+    timeStr = brlFallback.toISOString().split("T")[1].slice(0, 5);
+  }
   const utc = d.getTime() + (d.getTimezoneOffset() * 60000);
   const brl = new Date(utc - (3 * 3600000));
-  const date = brl.toISOString().split("T")[0];
-  const timeStr = brl.toTimeString().split(" ")[0].slice(0, 5);
   return { date, timeStr, fullDate: brl };
 }
 
@@ -14225,11 +14473,47 @@ export function syncWhatsappConversationsStore(db, force = false) {
     }
 
     const msgId = hist.id || `msg_hist_${hist.sentAt}`;
-    const alreadyExists = conv.messages.some(m => m.id === msgId || (m.timestamp === hist.sentAt && m.text === hist.message));
+    const histIdSet = new Set(
+      [hist.id, hist.messageId, hist.zaapId, hist.fallbackMessageId, hist.watchdogFallbackMessageId, hist.watchdogHeaderlessRetryMessageId]
+        .map(v => String(v || "").trim())
+        .filter(Boolean)
+    );
+    const histSentMs = hist.sentAt ? new Date(hist.sentAt).getTime() : NaN;
+    const normHistText = String(hist.message || "").trim();
+    const alreadyExists = conv.messages.some(m => {
+      if (!m) return false;
+      const mIds = [m.id, m.messageId, m.zapiMessageId, m.fallbackMessageId, m.watchdogFallbackMessageId, m.watchdogHeaderlessRetryMessageId]
+        .map(v => String(v || "").trim())
+        .filter(Boolean);
+      if (mIds.some(id => histIdSet.has(id))) return true;
+      if (m.timestamp === hist.sentAt && m.text === hist.message) return true;
+      if (!m.fromMe) return false;
+      const mMs = m.timestamp ? new Date(m.timestamp).getTime() : NaN;
+      const withinWindow = !Number.isNaN(histSentMs) && !Number.isNaN(mMs) && Math.abs(histSentMs - mMs) <= 120000;
+      if (!withinWindow) return false;
+      if (hist.triggerEvent && m.triggerEvent && hist.triggerEvent === m.triggerEvent) {
+        if (!hist.reservationCode || !m.reservationCode || hist.reservationCode === m.reservationCode) {
+          return true;
+        }
+      }
+      const normMText = String(m.text || "").trim();
+      if (normHistText.length >= 25 && normMText.length >= 25) {
+        if (normHistText === normMText || normHistText.includes(normMText) || normMText.includes(normHistText)) {
+          return true;
+        }
+      }
+      return false;
+    });
     if (!alreadyExists) {
+      const derivedStatus = hist.status === "failed"
+        ? "failed"
+        : (hist.deliveryStatus === "read"
+          ? "read"
+          : (hist.deliveryStatus === "delivered" || hist.whatsappSentConfirmed ? "delivered" : "sent"));
       conv.messages.push({
-        id: msgId,
-        messageId: msgId,
+        id: hist.messageId || msgId,
+        messageId: hist.messageId || msgId,
+        zapiMessageId: hist.zaapId || null,
         fromMe: true,
         senderName: "CorpFlats",
         senderPhone: "",
@@ -14240,8 +14524,10 @@ export function syncWhatsappConversationsStore(db, force = false) {
         caption: null,
         buttons: hist.buttons || [],
         triggerEvent: hist.triggerEvent || null,
+        reservationCode: hist.reservationCode || null,
         timestamp: hist.sentAt || new Date().toISOString(),
-        status: hist.status === "sent" ? "read" : "failed"
+        status: derivedStatus,
+        whatsappSentConfirmed: Boolean(hist.whatsappSentConfirmed || derivedStatus === "delivered" || derivedStatus === "read")
       });
     }
   }
@@ -20713,17 +20999,30 @@ export function isReservationOrFlatCheckedOut(db, resv, flatIdOverride = null, f
     const statusLower = String(resv.status || "").toLowerCase().trim();
     if (
       resv.checkoutDone === true ||
+      resv.earlyCheckout === true ||
       statusLower === "completed" ||
       statusLower === "checkout" ||
-      statusLower === "checked_out"
+      statusLower === "checked_out" ||
+      statusLower === "finalizada" ||
+      statusLower === "concluida"
     ) {
       return true;
     }
 
-    if (resv.actualCheckoutAt) {
-      const actualBrDate = new Date(new Date(resv.actualCheckoutAt).getTime() - 3 * 3600 * 1000)
-        .toISOString()
-        .substring(0, 10);
+    const rawActualOutIso = String(
+      resv.actualCheckoutAt ||
+      resv.earlyCheckoutReleasedAt ||
+      resv.earlyCheckoutAt ||
+      resv.checkedOutAt ||
+      resv.digitalCheckoutAt ||
+      ""
+    ).trim();
+    if (rawActualOutIso) {
+      const actualBrDate = /^\d{4}-\d{2}-\d{2}$/.test(rawActualOutIso)
+        ? rawActualOutIso
+        : new Date(new Date(rawActualOutIso).getTime() - 3 * 3600 * 1000)
+            .toISOString()
+            .substring(0, 10);
       if (!resv.checkinDate || actualBrDate >= resv.checkinDate) {
         return true;
       }
@@ -23360,6 +23659,65 @@ export function formatCheckoutReporterLabel(source = "manual", customActorName =
  * 2. Caso não haja saída prevista hoje pendente, localiza reserva em andamento (stayover: `checkinDate < todayStr && checkoutDate > todayStr`)
  *    ou hóspede que entrou hoje (`checkinDate === todayStr && checkoutDate > todayStr && status === "in_house"`) para registrar Check-out Antecipado.
  */
+function isReservationEligibleForCheckoutOrRestocker(r) {
+  if (!r) return false;
+  const st = String(r.status || "").toLowerCase().trim();
+  if (st === "cancelada" || st === "cancelado" || st === "cancelled" || st === "expirada" || st === "no_show") {
+    return false;
+  }
+  if (st === "pre_reserva" || st === "pendente" || st === "pending_payment") {
+    const chan = String(r.channel || "").toLowerCase();
+    const paySt = String(r.paymentStatus || "").toLowerCase().trim();
+    const isOtaOrB2b =
+      chan.includes("booking") ||
+      chan.includes("airbnb") ||
+      chan === "b2b" ||
+      chan.includes("b2b") ||
+      Boolean(r.b2bReservationNumber);
+    const isFaturadoOrCollect = Boolean(
+      r.isFaturadoBoleto ||
+      r.collectAtCheckin === true ||
+      String(r.paymentCollect || "").toLowerCase().trim() === "property" ||
+      r.isMonthlyGuest === true ||
+      ["faturado_boleto", "boleto_faturado", "boleto", "faturado_pj", "faturado_b2b"].includes(String(r.paymentMethod || "").toLowerCase().trim())
+    );
+    const hasPaidEvidence = Boolean(
+      r.pixEndToEndId ||
+      r.mpPaymentId ||
+      r.paidAt ||
+      Number(r.paidAmount || 0) > 0.01 ||
+      Number(r.amountPaid || 0) > 0.01 ||
+      (Array.isArray(r.payments) && r.payments.some(p => p && Number(p.amount) > 0.01)) ||
+      ["pago_total", "pago", "paid", "sinal_pago", "parcial"].includes(paySt)
+    );
+    const hasCheckinOrCheckout = Boolean(
+      r.actualCheckinAt ||
+      r.actualCheckinTime ||
+      r.checkedInAt ||
+      r.checkinDone ||
+      r.checkedIn ||
+      r.guestSelfCheckin ||
+      r.guestArrived ||
+      r.arrivedAt ||
+      r.keyDelivered ||
+      r.accessLiberated ||
+      r.doorPasswordSent ||
+      r.fnhrCompleted ||
+      r.preCheckinCompleted ||
+      r.hasPreCheckin ||
+      r.fnrhSignedAt ||
+      r.checkoutDone ||
+      r.actualCheckoutAt ||
+      r.checkedOutAt ||
+      r.digitalCheckoutAt ||
+      r.earlyCheckout ||
+      (Array.isArray(r.guests) && r.guests.some(g => g && (g.hasCompletedCheckin || g.entryAuthorized || g.checkinCompletedAt)))
+    );
+    return isOtaOrB2b || isFaturadoOrCollect || hasPaidEvidence || hasCheckinOrCheckout;
+  }
+  return true;
+}
+
 export function findCheckoutTargetReservationsForFlat(db, flatId, flatNumber, todayStr, options = {}) {
   if (!db || !Array.isArray(db.reservations)) return [];
   const fNumClean = String(flatNumber || "").replace(/\D/g, "").trim();
@@ -23371,10 +23729,7 @@ export function findCheckoutTargetReservationsForFlat(db, flatId, flatNumber, to
     const rNumClean = String(r.flatNumber || "").replace(/\D/g, "").trim();
     return Boolean(fNumClean && rNumClean && fNumClean === rNumClean);
   };
-  const isActiveRes = (r) => {
-    const st = String(r.status || "").toLowerCase();
-    return st !== "cancelada" && st !== "cancelado" && st !== "cancelled" && st !== "expirada" && st !== "no_show" && st !== "pre_reserva" && st !== "pendente";
-  };
+  const isActiveRes = (r) => isReservationEligibleForCheckoutOrRestocker(r);
   const isBlockedByUndoCooldown = (r) => {
     if (!respectUndoCooldown || !r) return false;
     const undoneAtMs = r._checkoutUndoneAt ? new Date(r._checkoutUndoneAt).getTime() : NaN;
@@ -23577,8 +23932,7 @@ export async function sendOverbookingManagerWhatsAppAlert(db, saveDatabase, rese
  */
 export async function applyReservationCheckoutAndEarlyRelease(db, saveDatabase, reservation, options = {}) {
   if (!db || !reservation) return { isEarlyCheckout: false, cancelledBreakfastCount: 0 };
-  const stLower = String(reservation.status || "").toLowerCase();
-  if (["cancelada", "cancelado", "cancelled", "expirada", "no_show", "pre_reserva", "pendente"].includes(stLower)) {
+  if (!isReservationEligibleForCheckoutOrRestocker(reservation)) {
     return { isEarlyCheckout: false, cancelledBreakfastCount: 0, skippedInactive: true };
   }
 
@@ -23928,11 +24282,7 @@ export function buildTodayCheckoutsSummaryForRestockers(db, todayOverride = null
     return f ? String(f.number).trim() : String(r?.flatId || "");
   };
 
-  const validReservations = reservations.filter(r => {
-    if (!r) return false;
-    const st = String(r.status || "").toLowerCase().trim();
-    return st !== "cancelada" && st !== "cancelado" && st !== "cancelled" && st !== "no_show" && st !== "pre_reserva" && st !== "pendente" && st !== "expirada";
-  });
+  const validReservations = reservations.filter(r => isReservationEligibleForCheckoutOrRestocker(r));
 
   const checkedOutMap = new Map();
   const pendingMap = new Map();
@@ -23943,17 +24293,31 @@ export function buildTodayCheckoutsSummaryForRestockers(db, todayOverride = null
 
     let actualDateBr = "";
     let extractedTime = r.actualCheckoutTime || r.earlyCheckoutTime || "";
-    if (r.actualCheckoutAt) {
-      const d = new Date(new Date(r.actualCheckoutAt).getTime() - 3 * 3600000);
-      if (!isNaN(d.getTime())) {
-        actualDateBr = d.toISOString().substring(0, 10);
-        if (!extractedTime) {
-          extractedTime = d.toISOString().substring(11, 16);
+    const rawActualOutIso = String(
+      r.actualCheckoutAt || r.earlyCheckoutReleasedAt || r.earlyCheckoutAt || r.checkedOutAt || r.digitalCheckoutAt || ""
+    ).trim();
+    if (rawActualOutIso) {
+      if (/^\d{4}-\d{2}-\d{2}$/.test(rawActualOutIso)) {
+        actualDateBr = rawActualOutIso;
+      } else {
+        const d = new Date(new Date(rawActualOutIso).getTime() - 3 * 3600000);
+        if (!isNaN(d.getTime())) {
+          actualDateBr = d.toISOString().substring(0, 10);
+          if (!extractedTime) {
+            extractedTime = d.toISOString().substring(11, 16);
+          }
         }
       }
     }
 
-    const isScheduledToday = r.checkoutDate === todayStr || r.earlyCheckoutDate === todayStr || actualDateBr === todayStr;
+    const rCoutDate = String(r.checkoutDate || "").trim().slice(0, 10);
+    const rEarlyCoutDate = String(r.earlyCheckoutDate || "").trim().slice(0, 10);
+    const rOrigCoutDate = String(r.originalCheckoutDate || "").trim().slice(0, 10);
+    const isScheduledToday =
+      rCoutDate === todayStr ||
+      rEarlyCoutDate === todayStr ||
+      actualDateBr === todayStr ||
+      (r.earlyCheckout === true && rOrigCoutDate === todayStr);
     if (!isScheduledToday) continue;
 
     const checkedOut = isReservationOrFlatCheckedOut(db, r, r.flatId, flatNum);
@@ -23962,7 +24326,7 @@ export function buildTodayCheckoutsSummaryForRestockers(db, todayOverride = null
         id: r.code || `RES-${r.id}`,
         flatNumber: flatNum,
         checkoutTime: extractedTime || nowBrl.timeStr || "hoje",
-        actualCheckoutAt: r.actualCheckoutAt || null,
+        actualCheckoutAt: rawActualOutIso || null,
         guestName: (r.guestName || "Hóspede").trim(),
         reservationCode: r.code || `RES-${r.id}`
       });
@@ -26912,6 +27276,48 @@ export async function checkAndScheduleReadyFlatsOnCheckinDay(dbOrGetter, saveDat
 }
 
 // ── Alerta Proativo das 13:45: Flat Pendente de Limpeza & Previsão de Chegada ──
+const SAME_DAY_CLEANING_DELAY_COOLDOWN_MS = 30 * 60 * 1000; // 30 min de carência pós-confirmação same-day (evita colisão com sameday_reservation + PDF do Manual)
+
+function hasInFlightInitialConfirmationForReservation(resv) {
+  const resKey = getReservationDedupKey(resv) || String(resv?.code || resv?.reservationCode || "");
+  if (!resKey) return false;
+  const prefix = `${resKey}:INITIAL_CONFIRMATION:`;
+  for (const key of inFlightDispatches) {
+    if (key.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+function getRecentSameDayConfirmationMs(db, resv, todayStr) {
+  if (!resv || resv.checkinDate !== todayStr) return 0;
+  let latestMs = 0;
+  const considerIso = (iso) => {
+    if (!iso) return;
+    const ms = new Date(iso).getTime();
+    if (!Number.isNaN(ms) && ms > latestMs) latestMs = ms;
+  };
+  considerIso(resv.confirmationWhatsappSentAt);
+  considerIso(resv.paidAt);
+  considerIso(resv.createdAt);
+  if (Array.isArray(resv.payments)) {
+    for (const p of resv.payments) {
+      considerIso(p?.date || p?.createdAt);
+    }
+  }
+  const rCode = String(resv.code || resv.reservationCode || "").trim().toUpperCase();
+  const rId = resv.id !== undefined && resv.id !== null ? String(resv.id) : "";
+  for (const h of (db?.whatsappHistory || [])) {
+    if (!h) continue;
+    if (h.triggerEvent !== "sameday_reservation" && h.triggerEvent !== "reservation_created" && h.triggerEvent !== "payment_confirmed") continue;
+    const hCode = String(h.reservationCode || "").trim().toUpperCase();
+    const hId = h.reservationId !== undefined && h.reservationId !== null ? String(h.reservationId) : "";
+    if ((rCode && hCode === rCode) || (rId && (hId === rId || hCode === rId))) {
+      considerIso(h.sentAt);
+    }
+  }
+  return latestMs;
+}
+
 export async function checkAndTriggerCleaningDelayAlerts(dbOrGetter, saveDatabase, createNotification, baseUrl = "", nowOverride = null) {
   try {
     const db = typeof dbOrGetter === "function" ? dbOrGetter() : dbOrGetter;
@@ -26950,6 +27356,8 @@ export async function checkAndTriggerCleaningDelayAlerts(dbOrGetter, saveDatabas
       !hasAnyRoomReadyBeenSentOrScheduled(db, r, todayStr, { includeScheduled: true })
     );
 
+    const nowBrTotalMinutes = brHour * 60 + brMinute;
+
     for (const resv of arrivingToday) {
       const flatNum = String(resv.flatNumber || "");
 
@@ -26967,10 +27375,41 @@ export async function checkAndTriggerCleaningDelayAlerts(dbOrGetter, saveDatabas
         continue;
       }
 
-      // Se o hóspede já informou previsão de chegada hoje ou já foi priorizado, não dispara novamente
+      // Carência anti-sobreposição para reservas de hoje recém-confirmadas (ex.: CF-945786 às 13:46):
+      // sameday_reservation já informa "Em Preparação pela Governança" + envia Manual PDF de 2MB;
+      // nunca disparar checkin_cleaning_delay em cima da confirmação (aguarda 30 min sem marcar enviado).
+      if (hasInFlightInitialConfirmationForReservation(resv)) {
+        console.log(`[Checkin Cleaning Delay] Confirmação inicial em andamento para ${resv.code || resv.id} (${resv.guestName}); adiando aviso de limpeza.`);
+        continue;
+      }
+      const recentSameDayConfirmMs = getRecentSameDayConfirmationMs(db, resv, todayStr);
+      if (
+        recentSameDayConfirmMs > 0 &&
+        (now.getTime() - recentSameDayConfirmMs) < SAME_DAY_CLEANING_DELAY_COOLDOWN_MS &&
+        (recentSameDayConfirmMs - now.getTime()) <= 5 * 60 * 1000
+      ) {
+        console.log(`[Checkin Cleaning Delay] Reserva ${resv.code || resv.id} (${resv.guestName}) confirmada há menos de 30min (sameday_reservation já avisou preparação); aguardando carência.`);
+        continue;
+      }
+
+      // Se o hóspede já informou previsão de chegada hoje (no WhatsApp ou no Pré-Check-in com ETA futuro) ou já foi priorizado, não dispara novamente
       if (resv.estimatedArrivalTime && resv.guestArrivalResponseAt?.startsWith(todayStr)) {
         resv.cleaningDelayAlertSentDate = todayStr;
         continue;
+      }
+      const preCheckinEtaRaw = String(resv.estimatedArrivalTime || resv.guests?.[0]?.estimatedArrivalTime || "").trim();
+      const etaMatch = /^(\d{1,2}):(\d{2})$/.exec(preCheckinEtaRaw);
+      if (etaMatch) {
+        const etaMinutes = Number(etaMatch[1]) * 60 + Number(etaMatch[2]);
+        const etaUpdatedIso = resv.checkedInAt || resv.guests?.[0]?.checkinCompletedAt || resv.updatedAt || "";
+        const etaInformedToday = Boolean(
+          etaUpdatedIso && (String(etaUpdatedIso).startsWith(todayStr) || getBrasiliaDateStrFromIso(etaUpdatedIso) === todayStr)
+        );
+        if (etaInformedToday && etaMinutes >= nowBrTotalMinutes + 15) {
+          console.log(`[Checkin Cleaning Delay] Hóspede ${resv.guestName} (${resv.code || resv.id}) já informou previsão de chegada hoje (${preCheckinEtaRaw}); suprimindo aviso redundante.`);
+          resv.cleaningDelayAlertSentDate = todayStr;
+          continue;
+        }
       }
 
       // Trava de Segurança: Modo de Teste / Sandbox (só ignora se nenhum destinatário elegível estiver autorizado)

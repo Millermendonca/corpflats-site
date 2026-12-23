@@ -376,11 +376,18 @@ export default function BreakfastProduction() {
       const res = await fetch(`/api/breakfast/orders/${order.id}/status`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status: "pending", cancelReason: null }),
+        body: JSON.stringify({ status: "pending", cancelReason: null, manuallyReactivated: true }),
         credentials: "include"
       })
       if (res.ok) {
-        patchLocalOrder(order.id, { status: "pending", cancelReason: null })
+        patchLocalOrder(order.id, {
+          status: "pending",
+          cancelReason: null,
+          manuallyReactivated: true,
+          cancelledManually: false,
+          cancelledByCheckout: false,
+          checkoutWarningInfo: null
+        })
         restoreScroll()
         toast({
           title: "Pedido Reativado!",
@@ -1334,17 +1341,19 @@ export default function BreakfastProduction() {
                                       <Badge variant="destructive" className="text-[10px] font-black uppercase px-2 py-0.5 shadow-none">
                                         {warningInfo?.isEarlyCheckout || order.cancelReason?.toLowerCase().includes("check-out antecipado")
                                           ? "⚡ Check-out Antecipado"
-                                          : order.cancelReason?.toLowerCase().includes("early check-out") || isCheckoutCancel
-                                            ? "🚪 Check-out Informado"
-                                            : order.cancelReason?.toLowerCase().includes("check-in")
-                                              ? "🔄 Check-in Alterado"
-                                              : order.cancelReason?.toLowerCase().includes("diária") || order.cancelReason?.toLowerCase().includes("reduzida")
-                                                ? "✂️ Diária Removida"
-                                                : order.cancelReason?.toLowerCase().includes("autoatendimento")
-                                                  ? "👤 Cancelado p/ Hóspede"
-                                                  : order.cancelReason?.toLowerCase().includes("desmarcado")
-                                                    ? "☕ Café Desmarcado"
-                                                    : "🚫 Cancelado"}
+                                          : order.cancelReason?.toLowerCase().includes("no-show") || order.cancelReason?.toLowerCase().includes("no show")
+                                            ? "🚫 No-Show"
+                                            : order.cancelReason?.toLowerCase().includes("early check-out") || isCheckoutCancel
+                                              ? "🚪 Check-out Informado"
+                                              : order.cancelReason?.toLowerCase().includes("check-in")
+                                                ? "🔄 Check-in Alterado"
+                                                : order.cancelReason?.toLowerCase().includes("diária") || order.cancelReason?.toLowerCase().includes("reduzida")
+                                                  ? "✂️ Diária Removida"
+                                                  : order.cancelReason?.toLowerCase().includes("autoatendimento")
+                                                    ? "👤 Cancelado p/ Hóspede"
+                                                    : order.cancelReason?.toLowerCase().includes("desmarcado")
+                                                      ? "☕ Café Desmarcado"
+                                                      : "🚫 Cancelado"}
                                       </Badge>
                                     </div>
                                     <p className="text-xs font-bold text-rose-900 dark:text-rose-200 leading-relaxed pl-5.5">

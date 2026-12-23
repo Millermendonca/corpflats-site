@@ -160,16 +160,20 @@ function htmlToStructuredCancellationText(html = "") {
 }
 
 /**
- * Detecta intenção de cancelamento em e-mails recebidos, diferenciando-os de confirmações
- * de reserva que citam políticas de cancelamento ou termos genéricos.
+ * Detecta intenção de cancelamento em e-mails recebidos, diferenciando-os de:
+ * - confirmações/vouchers que citam políticas de cancelamento; e
+ * - solicitações pendentes de aprovação do hotel / pedidos de isenção de multa ou no-show
+ *   ("aceite ou recuse", "seria possível cancelar sem cobrança de no-show?"), que NÃO devem
+ *   cancelar a reserva automaticamente e sim alertar o gestor para decisão manual.
  *
  * @param {object|string} emailData - Dados do e-mail (subject, text, html, summary, etc.)
- * @returns {{ isCancellation: boolean, isVoucher: boolean, confidence: number, cancellationKeywords: string[] }}
+ * @returns {{ isCancellation: boolean, requiresApproval: boolean, isCancellationRequestPendingApproval: boolean, isVoucher: boolean, confidence: number, cancellationKeywords: string[], approvalSignals: string[] }}
  */
 export function detectB2bEmailIntent(emailData = {}) {
   let subject = "";
   let text = "";
   let html = "";
+  let fromLower = "";
 
   if (typeof emailData === "string") {
     text = emailData;
@@ -177,6 +181,7 @@ export function detectB2bEmailIntent(emailData = {}) {
     subject = String(emailData.subject || emailData.Subject || "").trim();
     text = String(emailData.text || emailData.bodyText || emailData.summary || "").trim();
     html = String(emailData.html || emailData.bodyHtml || emailData.content || "").trim();
+    fromLower = String(emailData.from || emailData.fromAddress || emailData.fromEmail || "").trim().toLowerCase();
   }
 
   // Remove prefixos comuns de resposta e encaminhamento de threads de e-mail (Re:, RES:, Fwd:, ENC:, etc.)
@@ -216,6 +221,21 @@ export function detectB2bEmailIntent(emailData = {}) {
   const bodyActionCancellationPattern =
     /(?:(?:SOLICITA(?:MOS)?|SOLICITO|PEDIMOS|FAVOR|POR\s+FAVOR|GENTILEZA|PROCEDER\s+COM\s+O|EFETUAR\s+O|CONFIRMAMOS\s+O|INFORMAMOS\s+O|COMUNICAMOS\s+O|NOTIFICAMOS\s+O)\s+(?:O\s+)?CANCELAMENTO|(?:FAVOR|POR\s+FAVOR|GENTILEZA|PODERIA(?:M)?|PRECISAMOS|SOLICITO|SOLICITAMOS)\s+(?:EFETUAR\s+O\s+|PROCEDER\s+COM\s+O\s+)?CANCELAR|RESERVA\s+(?:N[ºO°#]?\s*[\w-]+\s+|ACIMA\s+|ABAIXO\s+)?(?:FOI|ENCONTRA-SE|ESTA|ESTÁ)\s+CANCELADA|VOUCHER\s+(?:N[ºO°#]?\s*[\w-]+\s+)?(?:FOI|ENCONTRA-SE|ESTA|ESTÁ)\s+CANCELADO|(?:STATUS|SITUA[CÇ][AÃ]O)\s*(?:DA\s+RESERVA|DO\s+VOUCHER)?\s*[:\-]\s*CANCELAD[OA]\b|CANCELAMENTO\s+(?:D[AEO]\s+RESERVA\s+)?(?:N[ºO°#]?\s*[\w-]+\s+)?(?:REALIZADO|EFETUADO|PROCESSADO|CONFIRMADO)\s+COM\s+SUCESSO|PLEASE\s+CANCEL\s+(?:THE\s+|THIS\s+)?(?:BOOKING|RESERVATION)|WE\s+REQUEST\s+(?:THE\s+)?CANCELLATION|(?:RESERVATION|BOOKING|VOUCHER)\s+(?:#?[\w-]+\s+)?HAS\s+BEEN\s+CANCELL?ED)/i;
 
+  // Padrões de solicitação pendente de aprovação do hotel / pedido de exceção ou isenção de no-show/multa
+  // Ex.: e-mail do portal B2B "Solicitação de Cancelamento de Reserva" pedindo "aceite ou recuse" / "sem a cobrança de no-show?"
+  const explicitApprovalCtaPattern =
+    /(?:ACEITE\s+OU\s+RECUSE|ACEITAR\s+OU\s+RECUSAR|APROVE\s+OU\s+RECUSE|APROVAR\s+OU\s+RECUSAR|APROVE\s+OU\s+REJEITE|APROVAR\s+OU\s+REJEITAR|CONFIRME\s+OU\s+RECUSE|DEFERIR\s+OU\s+INDEFERIR|ACCEPT\s+OR\s+(?:DECLINE|REFUSE|REJECT)|APPROVE\s+OR\s+(?:DECLINE|REFUSE|REJECT)|AGUARDANDO\s+(?:SUA\s+|A\s+)?(?:APROVACAO|ACEITE|ANALISE|RESPOSTA)\s+D[OA]\s+HOTEL|(?:PENDENTE|AGUARDA)\s+(?:DE\s+)?(?:APROVACAO|ACEITE|ANALISE)\s+D[OA]\s+HOTEL|CLIQUE\s+(?:NO\s+LINK\s+ABAIXO|AQUI)\s+PARA\s+(?:ACEITAR|APROVAR|RECUSAR|REJEITAR|RESPONDER\s+(?:A\s+)?ESTA\s+SOLICITACAO))/i;
+
+  const b2bPortalCancelRequestTemplatePattern =
+    /(?:GOSTARIA\s+DE\s+SOLICITAR\s+O\s+CANCELAMENTO\s+DA\s+MINHA\s+RESERVA|SOLICITACAO\s+DE\s+CANCELAMENTO\s+DE\s+RESERVA\b[\s\S]{0,400}(?:OBSERVACAO\s+DO\s+HOSPEDE|GOSTARIA\s+DE\s+SOLICITAR\s+O\s+CANCELAMENTO))/i;
+
+  const isB2bPortalApprovalSubject =
+    fromLower.includes("b2breservas") &&
+    /^SOLICITACAO\s+DE\s+CANCELAMENTO(?:\s+D[AE]\s+RESERVA)?$/i.test(cleanSubject);
+
+  const waiverOrExceptionInquiryPattern =
+    /(?:(?:SERIA\s+POSSIVEL|GOSTARIA\s+DE\s+SABER\s+SE\s+(?:E|HA)\s+POSSIVEL|PODERIA(?:M)?\s+(?:VERIFICAR|CONFIRMAR|INFORMAR|AVALIAR|LIBERAR|AUTORIZAR)|VERIFICAR\s+A\s+POSSIBILIDADE\s+DE|HA\s+POSSIBILIDADE\s+DE|EXISTE\s+(?:A\s+)?POSSIBILIDADE\s+DE|CONSEGUIRIA(?:M)?|CONSEGUE(?:M)?|TERIA\s+COMO|HA\s+COMO|AUTORIZARIA(?:M)?)\b[^\n]{0,90}\b(?:CANCELAR|CANCELAMENTO|ISENCAO|ABON[OA]|SEM\s+(?:A\s+)?COBRANCA|SEM\s+MULTA|SEM\s+(?:ONUS|CUSTO|NO[-\s]?SHOW))|CANCELAR\b[^\n]{0,80}\bSEM\s+(?:A\s+)?(?:COBRANCA\s+DE\s+NO[-\s]?SHOW|NO[-\s]?SHOW|MULTA|ONUS|CUSTO)\s*\?|(?:ISENCAO|ABONO|DISPENSA|EXCECAO)\s+(?:DE\s+|DA\s+|PARA\s+)?(?:MULTA|NO[-\s]?SHOW|COBRANCA|PENALIDADE|CANCELAMENTO)|(?:SOLICITACAO|PEDIDO)\s+DE\s+(?:CANCELAMENTO\s+)?(?:SEM\s+(?:A\s+)?(?:COBRANCA|MULTA|NO[-\s]?SHOW|ONUS|CUSTO)|ISENCAO\s+DE\s+(?:NO[-\s]?SHOW|MULTA))|(?:WOULD\s+IT\s+BE\s+POSSIBLE\s+TO\s+CANCEL|WAIVE\s+(?:THE\s+)?(?:CANCELLATION\s+FEE|NO[-\s]?SHOW|PENALTY)|CANCEL\s+WITHOUT\s+(?:PENALTY|NO[-\s]?SHOW|CHARGE|FEE)\s*\?))/i;
+
   // Padrões de voucher / confirmação
   const voucherPattern =
     /(?:CONFIRMA[CÇ][AÃ]O\s+D[AE]\s+RESERVA|\bVOUCHER\b|CONFIRMED\s+BOOKING|BOOKING\s+CONFIRMATION|NOVO\s+VOUCHER)/i;
@@ -230,14 +250,52 @@ export function detectB2bEmailIntent(emailData = {}) {
   const hasBodyActionCancellation = bodyActionCancellationPattern.test(cleanBody);
   const hasVoucherSignals = voucherPattern.test(cleanSubject) || voucherPattern.test(cleanBody);
 
+  const approvalSignals = [];
+  if (explicitApprovalCtaPattern.test(fullText)) approvalSignals.push("explicit_approval_cta");
+  if (b2bPortalCancelRequestTemplatePattern.test(fullText)) approvalSignals.push("b2b_portal_cancel_request_template");
+  if (isB2bPortalApprovalSubject) approvalSignals.push("b2b_portal_approval_subject");
+  if (waiverOrExceptionInquiryPattern.test(fullText)) approvalSignals.push("waiver_or_exception_inquiry");
+
+  const hasCancellationContext =
+    hasSubjectCancellation ||
+    hasBodyActionCancellation ||
+    cancellationKeywordsFound.length > 0;
+
+  // 0. Prioridade absoluta de proteção: pedido de cancelamento pendente de aprovação do hotel
+  //    ou pedido de isenção de no-show/multa NUNCA cancela automaticamente a reserva no PMS.
+  const isStrongApprovalRequest =
+    approvalSignals.includes("explicit_approval_cta") ||
+    approvalSignals.includes("b2b_portal_cancel_request_template") ||
+    approvalSignals.includes("b2b_portal_approval_subject");
+  const isWaiverApprovalRequest =
+    approvalSignals.includes("waiver_or_exception_inquiry") &&
+    hasCancellationContext &&
+    !isOnlyPolicyNotice &&
+    (!hasVoucherSignals || hasBodyActionCancellation || hasSubjectCancellation);
+
+  if ((isStrongApprovalRequest && hasCancellationContext) || isWaiverApprovalRequest) {
+    return {
+      isCancellation: false,
+      requiresApproval: true,
+      isCancellationRequestPendingApproval: true,
+      isVoucher: false,
+      confidence: 0.98,
+      cancellationKeywords: Array.from(new Set(cancellationKeywordsFound)),
+      approvalSignals
+    };
+  }
+
   // 1. Prioridade máxima: se o corpo contém comando de ação de cancelamento explícito,
   // cancelamento prevalece mesmo se o assunto da thread contiver "Confirmação de Reserva" (reply/forward histórico)
   if (hasBodyActionCancellation) {
     return {
       isCancellation: true,
+      requiresApproval: false,
+      isCancellationRequestPendingApproval: false,
       isVoucher: false,
       confidence: 0.95,
-      cancellationKeywords: Array.from(new Set(cancellationKeywordsFound))
+      cancellationKeywords: Array.from(new Set(cancellationKeywordsFound)),
+      approvalSignals: []
     };
   }
 
@@ -245,9 +303,12 @@ export function detectB2bEmailIntent(emailData = {}) {
   if (hasSubjectCancellation) {
     return {
       isCancellation: true,
+      requiresApproval: false,
+      isCancellationRequestPendingApproval: false,
       isVoucher: false,
       confidence: 1.0,
-      cancellationKeywords: Array.from(new Set(cancellationKeywordsFound))
+      cancellationKeywords: Array.from(new Set(cancellationKeywordsFound)),
+      approvalSignals: []
     };
   }
 
@@ -255,9 +316,12 @@ export function detectB2bEmailIntent(emailData = {}) {
   if (hasVoucherSignals) {
     return {
       isCancellation: false,
+      requiresApproval: false,
+      isCancellationRequestPendingApproval: false,
       isVoucher: true,
       confidence: 0.95,
-      cancellationKeywords: []
+      cancellationKeywords: [],
+      approvalSignals: []
     };
   }
 
@@ -265,9 +329,12 @@ export function detectB2bEmailIntent(emailData = {}) {
   if (isOnlyPolicyNotice) {
     return {
       isCancellation: false,
+      requiresApproval: false,
+      isCancellationRequestPendingApproval: false,
       isVoucher: false,
       confidence: 0.0,
-      cancellationKeywords: []
+      cancellationKeywords: [],
+      approvalSignals: []
     };
   }
 
@@ -275,17 +342,23 @@ export function detectB2bEmailIntent(emailData = {}) {
   if (cancellationKeywordsFound.length > 0 && !isOnlyPolicyNotice && /CANCEL/i.test(cleanSubject)) {
     return {
       isCancellation: true,
+      requiresApproval: false,
+      isCancellationRequestPendingApproval: false,
       isVoucher: false,
       confidence: 0.8,
-      cancellationKeywords: Array.from(new Set(cancellationKeywordsFound))
+      cancellationKeywords: Array.from(new Set(cancellationKeywordsFound)),
+      approvalSignals: []
     };
   }
 
   return {
     isCancellation: false,
+    requiresApproval: false,
+    isCancellationRequestPendingApproval: false,
     isVoucher: false,
     confidence: 0.0,
-    cancellationKeywords: []
+    cancellationKeywords: [],
+    approvalSignals: []
   };
 }
 
@@ -413,11 +486,27 @@ export function extractCancellationData(emailData = {}) {
     }
   }
 
-  // 6. Motivo do cancelamento
+  // 6. Motivo do cancelamento, observação do solicitante/hóspede e link de aprovação (se existir)
   let reason = null;
   const reasonMatch = combined.match(/(?:motivo|justificativa|reason)[:\s]+([^\n\r]{4,120})/i);
   if (reasonMatch) {
     reason = reasonMatch[1].trim();
+  }
+
+  let guestObservation = null;
+  const obsMatch = combined.match(
+    /observa[cç][aã]o(?:\s+d[oa]\s+(?:h[óo]spede|solicitante|ag[êe]ncia|cliente))?[:\s]+([\s\S]{4,350}?)(?=\n\s*(?:por\s+favor[,\s]+(?:aceite|aprove|clique)|obrigad[oa]|atenciosamente|https?:\/\/)|$)/i
+  );
+  if (obsMatch) {
+    guestObservation = obsMatch[1].replace(/\s+/g, " ").trim();
+  }
+
+  let approvalUrl = null;
+  const urlMatch =
+    `${html}\n${combined}`.match(/https?:\/\/[^\s"'<>]*b2breservas\.com\.br[^\s"'<>]*/i) ||
+    `${html}\n${combined}`.match(/(?:aceite\s+ou\s+recuse|clicando\s+no\s+link\s+abaixo|clique\s+no\s+link)[\s\S]{0,160}?(https?:\/\/[^\s"'<>]+)/i);
+  if (urlMatch) {
+    approvalUrl = (urlMatch[1] || urlMatch[0]).replace(/[.,;)]+$/, "").trim();
   }
 
   return {
@@ -427,7 +516,9 @@ export function extractCancellationData(emailData = {}) {
     guestName,
     checkinDate,
     checkoutDate,
-    reason
+    reason,
+    guestObservation,
+    approvalUrl
   };
 }
 
@@ -834,6 +925,50 @@ export function formatBlockedCancellationAlert(reservation = {}, matchResult = {
 }
 
 /**
+ * Formata mensagem estruturada de alerta urgente para solicitação de cancelamento B2B
+ * que exige aprovação manual do gestor (ex: pedido de isenção de no-show / "aceite ou recuse")
+ */
+export function formatPendingApprovalCancellationAlert(reservation = null, cancelExtract = {}, emailData = {}) {
+  const flat = reservation?.flatNumber || "N/A";
+  const guest = reservation?.guestName || cancelExtract?.guestName || "Hóspede não informado";
+  const agency = reservation?.agencyName || reservation?.companyName || "Agência B2B";
+  const checkin = reservation?.checkinDate || cancelExtract?.checkinDate || "N/A";
+  const checkout = reservation?.checkoutDate || cancelExtract?.checkoutDate || "N/A";
+  const code = reservation?.code || (reservation?.id ? String(reservation.id) : "Não vinculada");
+  const b2bNum = reservation?.b2bReservationNumber || cancelExtract?.b2bReservationNumber || "N/A";
+  const rloc = reservation?.b2bLocatorRloc || reservation?.locator || reservation?.rloc || cancelExtract?.rloc || "N/A";
+  const currentStatus = reservation?.status || "não localizada";
+  const b2bDisplay =
+    b2bNum !== "N/A" && rloc !== "N/A" && rloc !== b2bNum
+      ? `${b2bNum} (RLOC: ${rloc})`
+      : b2bNum !== "N/A"
+        ? b2bNum
+        : rloc;
+  const observation = cancelExtract?.guestObservation || cancelExtract?.reason || "";
+  const approvalUrl = cancelExtract?.approvalUrl || "";
+  const subject =
+    emailData && typeof emailData === "object"
+      ? String(emailData.subject || emailData.Subject || "").trim()
+      : "";
+
+  return (
+    `⚠️ *SOLICITAÇÃO DE CANCELAMENTO B2B (AGUARDANDO SUA DECISÃO)*\n\n` +
+    `Foi recebido um e-mail pedindo aprovação/isenção para cancelar uma reserva B2B:\n` +
+    `🏨 *Flat:* ${flat}\n` +
+    `👤 *Hóspede:* ${guest}\n` +
+    `🏢 *Agência/Empresa:* ${agency}\n` +
+    `📅 *Período:* ${checkin} até ${checkout}\n` +
+    `🔢 *Código PMS:* ${code} _(status atual: ${currentStatus})_\n` +
+    `🏷️ *B2B / RLOC:* ${b2bDisplay}\n` +
+    (subject ? `✉️ *Assunto:* ${subject}\n` : "") +
+    (observation ? `📝 *Observação / Pedido:* "${observation}"\n` : "") +
+    (approvalUrl ? `🔗 *Link do Portal:* ${approvalUrl}\n` : "") +
+    `\n🔒 *Ação do Sistema:* A reserva *NÃO foi cancelada automaticamente* porque o e-mail solicita aprovação do hotel ou isenção de multa/no-show.\n` +
+    `👉 *Ação Necessária:* Avalie e aceite ou recuse diretamente no portal B2B e ajuste o status no PMS se necessário.`
+  );
+}
+
+/**
  * Executa o fluxo integral de cancelamento autônomo B2B a partir de um e-mail:
  * 1. Valida intenção de cancelamento (detectB2bEmailIntent).
  * 2. Localiza a reserva em 4 camadas (matchReservationForCancellation).
@@ -873,6 +1008,175 @@ export async function executeAutonomousB2bCancellation(db, emailData = {}, optio
   }
 
   const intent = detectB2bEmailIntent(emailData);
+
+  // ── TRAVA DE APROVAÇÃO: Pedido de cancelamento aguardando aceite/recusa ou isenção de no-show/multa ──
+  // NUNCA cancela automaticamente a reserva no PMS; registra auditoria e alerta o gestor no WhatsApp.
+  if (intent.requiresApproval || intent.isCancellationRequestPendingApproval) {
+    const cancelExtract = extractCancellationData(emailData);
+    const dedupeKey = buildB2bCancelAlertDedupeKey(emailData, cancelExtract);
+    const matchResult = matchReservationForCancellation(db, cancelExtract);
+    const reservation = matchResult.matched ? matchResult.reservation : null;
+
+    const hasReservationIdentifiers = Boolean(
+      reservation ||
+      cancelExtract.b2bReservationNumber ||
+      cancelExtract.rloc ||
+      cancelExtract.pmsCode ||
+      (cancelExtract.guestName && cancelExtract.checkinDate) ||
+      fromLower.includes("b2breservas")
+    );
+
+    if (!hasReservationIdentifiers && matchResult.candidatesCount === 0) {
+      if (dedupeKey) recordProcessedB2bCancelAlert(db, [dedupeKey]);
+      return {
+        success: false,
+        cancelled: false,
+        requiresApproval: true,
+        blockedReason: "NOT_B2B_RESERVATION_CONTEXT",
+        matchedBy: null,
+        alertSent: false
+      };
+    }
+
+    if (reservation) {
+      const currentResStatus = String(reservation.status || "").toLowerCase().trim();
+      if (currentResStatus === "cancelada" || currentResStatus === "cancelled") {
+        if (dedupeKey) recordProcessedB2bCancelAlert(db, [`pending_approval:${dedupeKey}`, dedupeKey]);
+        return {
+          success: true,
+          cancelled: false,
+          alreadyCancelled: true,
+          requiresApproval: true,
+          blockedReason: "CANCELLATION_APPROVAL_REQUIRED",
+          reservationCode: reservation.code || String(reservation.id),
+          reservation,
+          matchedBy: matchResult.matchedBy,
+          alertSent: false
+        };
+      }
+    }
+
+    const approvalDedupeKey = dedupeKey
+      ? `pending_approval:${reservation?.id || reservation?.code || "unmatched"}:${dedupeKey}`
+      : "";
+    if (approvalDedupeKey && hasProcessedB2bCancelAlert(db, approvalDedupeKey)) {
+      return {
+        success: false,
+        cancelled: false,
+        requiresApproval: true,
+        alreadyAlerted: true,
+        blockedReason: "CANCELLATION_APPROVAL_REQUIRED",
+        reservationCode: reservation?.code || (reservation?.id ? String(reservation.id) : null),
+        reservation: reservation || null,
+        matchedBy: matchResult.matched ? matchResult.matchedBy : null,
+        alertSent: false
+      };
+    }
+    recordProcessedB2bCancelAlert(db, [approvalDedupeKey, dedupeKey].filter(Boolean));
+
+    const adminPhone = resolveB2bManagerWhatsApp(db);
+    const obsSnippet = cancelExtract.guestObservation || cancelExtract.reason || "Solicitação de cancelamento pendente de aprovação do hotel";
+
+    if (reservation) {
+      if (!Array.isArray(reservation.auditLogs)) reservation.auditLogs = [];
+      reservation.auditLogs.unshift({
+        id: `audit_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        timestamp: nowIso,
+        action: "cancellation_request_pending_approval",
+        event: "B2B_EMAIL_CANCELLATION_APPROVAL_REQUIRED",
+        actor: { id: null, name: "Sistema Autônomo B2B", role: "system", type: "system" },
+        source: "E-mail de Solicitação de Cancelamento B2B",
+        description: `Solicitação de cancelamento B2B pendente de aprovação do hotel (reserva mantida como "${reservation.status}"). Pedido: ${obsSnippet}`,
+        changes: [{ field: "status", label: "Status da Reserva", oldValue: reservation.status, newValue: reservation.status }]
+      });
+    }
+
+    if (!Array.isArray(db.auditLogs)) db.auditLogs = [];
+    const approvalLogId = db.auditLogs.length > 0 ? (Number(db.auditLogs[0].id) || db.auditLogs.length) + 1 : 1;
+    db.auditLogs.unshift({
+      id: approvalLogId,
+      timestamp: nowIso,
+      level: "warning",
+      category: "reservation",
+      action: reservation ? "RESERVATION_CANCELLATION_APPROVAL_REQUIRED" : "B2B_CANCELLATION_APPROVAL_UNMATCHED",
+      actor: { name: "Sistema Autônomo B2B", role: "system", type: "system" },
+      source: "b2b_email_cancellation",
+      details: {
+        reservationId: reservation?.id || null,
+        reservationCode: reservation?.code || null,
+        flatNumber: reservation?.flatNumber || null,
+        guestName: reservation?.guestName || cancelExtract.guestName || null,
+        status: reservation?.status || null,
+        b2bReservationNumber: reservation?.b2bReservationNumber || cancelExtract.b2bReservationNumber || null,
+        matchedBy: matchResult.matched ? matchResult.matchedBy : null,
+        approvalSignals: intent.approvalSignals || [],
+        guestObservation: cancelExtract.guestObservation || null,
+        approvalUrl: cancelExtract.approvalUrl || null
+      }
+    });
+
+    const approvalNotif = {
+      category: "reservation",
+      title: "⚠️ Solicitação de Cancelamento B2B (Aguardando Decisão)",
+      message: reservation
+        ? `Reserva ${reservation.code || reservation.id} (${reservation.guestName}, Flat ${reservation.flatNumber}) recebeu pedido de cancelamento/isenção de no-show e NÃO foi cancelada automaticamente.`
+        : `Recebida solicitação de cancelamento B2B (#${cancelExtract.b2bReservationNumber || "N/A"}) aguardando aprovação manual do hotel.`,
+      severity: "warning",
+      targetUrl: reservation ? `/reservas?code=${reservation.code || reservation.id}` : "/emails",
+      metadata: {
+        reservationId: reservation?.id || null,
+        reservationCode: reservation?.code || null,
+        flatNumber: reservation?.flatNumber || null,
+        guestName: reservation?.guestName || cancelExtract.guestName || null,
+        blockedReason: "CANCELLATION_APPROVAL_REQUIRED",
+        approvalSignals: intent.approvalSignals || [],
+        guestObservation: cancelExtract.guestObservation || null,
+        approvalUrl: cancelExtract.approvalUrl || null
+      }
+    };
+    if (typeof options.createNotification === "function") {
+      options.createNotification(approvalNotif);
+    } else {
+      if (!Array.isArray(db.notifications)) db.notifications = [];
+      db.notifications.unshift({ id: Date.now(), ...approvalNotif, createdAt: nowIso, read: false });
+    }
+
+    const zapiFn = options.sendZapiMessage || sendZapiMessage;
+    let alertSent = false;
+    if (typeof zapiFn === "function") {
+      try {
+        const approvalAlertMsg = formatPendingApprovalCancellationAlert(reservation, cancelExtract, emailData);
+        await Promise.race([
+          zapiFn(adminPhone, approvalAlertMsg, {
+            db,
+            isAdminAlert: true,
+            bypassTestMode: true,
+            recipientRole: "developer",
+            triggerEvent: "b2b_cancellation_approval_required_alert"
+          }),
+          new Promise((_, reject) => setTimeout(() => reject(new Error("Z-API timeout")), 2000))
+        ]);
+        alertSent = true;
+      } catch (zErr) {
+        console.warn("[B2B Cancellation] Falha ao enviar WhatsApp de aprovação pendente ao gestor:", zErr?.message || zErr);
+      }
+    }
+
+    if (typeof options.saveDatabase === "function") {
+      options.saveDatabase("b2b_cancellation_approval_required");
+    }
+
+    return {
+      success: false,
+      cancelled: false,
+      requiresApproval: true,
+      blockedReason: "CANCELLATION_APPROVAL_REQUIRED",
+      reservationCode: reservation?.code || (reservation?.id ? String(reservation.id) : null),
+      reservation: reservation || null,
+      matchedBy: matchResult.matched ? matchResult.matchedBy : null,
+      alertSent
+    };
+  }
 
   if (!intent.isCancellation) {
     return {

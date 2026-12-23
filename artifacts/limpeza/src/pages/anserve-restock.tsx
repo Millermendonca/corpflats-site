@@ -171,6 +171,7 @@ export interface FlatStatusItem {
     totalLaunchedAmount?: number;
     pendingBalance?: number;
     hadPriorConsumptionWhatsapp?: boolean;
+    hasFinalCheckoutInspection?: boolean;
     dailyLaunches?: DailyLaunchGroup[];
     consumedCourtesyItems?: ConsumedCourtesyItem[];
     welcomeKitSummary?: {
@@ -1180,10 +1181,20 @@ export default function AnserveRestockPage() {
   };
 
   // Open "Lançar Consumo do Dia" modal
-  const handleOpenLaunchConsumo = (flat: FlatStatusItem) => {
+  const handleOpenLaunchConsumo = (
+    flat: FlatStatusItem,
+    initialUnoccupiedMode: UnoccupiedLaunchMode = "internal_adjustment"
+  ) => {
     setLaunchModalFlat(flat);
-    setUnoccupiedLaunchMode("internal_adjustment");
-    setLaunchDateYmd(getTodayYmdBr());
+    const useLinkLast =
+      initialUnoccupiedMode === "link_last_reservation" &&
+      Boolean(flat.lastDepartedReservation);
+    setUnoccupiedLaunchMode(useLinkLast ? "link_last_reservation" : "internal_adjustment");
+    setLaunchDateYmd(
+      useLinkLast && flat.lastDepartedReservation?.checkOut
+        ? flat.lastDepartedReservation.checkOut
+        : getTodayYmdBr()
+    );
     setLaunchedQuantities({});
     setWelcomeKitWaterConsumed(0);
     setWelcomeKitPeanutsConsumed(0);
@@ -3252,9 +3263,9 @@ export default function AnserveRestockPage() {
                           <Button
                             size="sm"
                             onClick={() => handleOpenLaunchConsumo(flat)}
-                            className="rounded-2xl text-xs font-bold bg-sky-600 hover:bg-sky-700 text-white h-9 shadow-xs"
+                            className="rounded-2xl text-xs font-bold bg-[#0F3D4C] hover:bg-[#091E26] text-white h-9 shadow-xs"
                           >
-                            <Plus className="w-3.5 h-3.5 mr-1" />
+                            <Plus className="w-3.5 h-3.5 mr-1" aria-hidden="true" />
                             {isLivre || isEntradaHoje ? "Lançar Falta" : "Lançar Consumo"}
                           </Button>
 
@@ -3264,10 +3275,32 @@ export default function AnserveRestockPage() {
                             onClick={() => handleOpenSemConsumo(flat)}
                             className="rounded-2xl text-xs font-bold border-emerald-500/40 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 h-9"
                           >
-                            <CheckCircle2 className="w-3.5 h-3.5 mr-1" />
+                            <CheckCircle2 className="w-3.5 h-3.5 mr-1" aria-hidden="true" />
                             {isLivre || isEntradaHoje ? "Conforme" : "Sem Consumo"}
                           </Button>
                         </div>
+
+                        {/* Atalho direto para lançar consumo pós-check-out na última reserva que saiu do flat */}
+                        {(isLivre || isEntradaHoje) && flat.lastDepartedReservation && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant={flat.lastDepartedReservation.hasFinalCheckoutInspection ? "outline" : "default"}
+                            onClick={() => handleOpenLaunchConsumo(flat, "link_last_reservation")}
+                            className={`w-full rounded-2xl text-[11px] font-bold h-9 gap-1.5 ${
+                              flat.lastDepartedReservation.hasFinalCheckoutInspection
+                                ? "border-[#0F3D4C]/35 text-[#0F3D4C] dark:border-[#C5A059]/45 dark:text-[#E5C98B] hover:bg-[#0F3D4C]/10"
+                                : "bg-[#091E26] hover:bg-[#0F3D4C] text-[#E5C98B] border border-[#C5A059]/50 shadow-xs"
+                            }`}
+                          >
+                            <History className="w-3.5 h-3.5 text-[#C5A059] shrink-0" aria-hidden="true" />
+                            <span className="truncate">
+                              Lançar Consumo p/ {flat.lastDepartedReservation.guestName.split(" ")[0]}
+                              {flat.lastDepartedReservation.checkOutBr ? ` (saída ${flat.lastDepartedReservation.checkOutBr})` : ""}
+                            </span>
+                            <span className="sr-only"> no Flat {flat.flatNumber}</span>
+                          </Button>
+                        )}
 
                         {/* Botões NQ e NP: exibidos apenas quando há hóspede hospedado no quarto (Ocupado ou Saída Hoje antes do check-out) */}
                         {(isOcupado || isCheckout) && !flat.isCheckedOut && (

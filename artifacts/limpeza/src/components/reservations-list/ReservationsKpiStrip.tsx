@@ -37,7 +37,7 @@ export const ReservationsKpiStrip: React.FC<ReservationsKpiStripProps> = ({
       const recDate = r.receivedAtIso ? r.receivedAtIso.slice(0, 10) : "";
       if (recDate === todayStr) arrivedTodaySystemCount++;
 
-      if (r.canonicalStatus === "cancelada" || r.canonicalStatus === "expirada") {
+      if (r.canonicalStatus === "cancelada" || r.canonicalStatus === "expirada" || r.canonicalStatus === "no_show") {
         cancelledOrExpiredCount++;
         continue;
       }

@@ -18,7 +18,7 @@ import { Switch } from "@/components/ui/switch"
 import { Popover, PopoverTrigger, PopoverContent, PopoverAnchor } from "@/components/ui/popover"
 import { 
   CalendarDays, Plus, Wand2, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Search, 
-  Calendar as CalendarIcon, User, Users, Phone, Mail, ShieldAlert, CheckCircle2,
+  Calendar as CalendarIcon, User, Users, Phone, Mail, ShieldAlert, CheckCircle2, Ban,
   Clock, DollarSign, BedDouble, AlertTriangle, Lock, Trash2, Edit3, MessageCircle, KeyRound, Sparkles, FileText, Tag, Coffee, Building2, Wind, Zap, Bed, Check, RotateCcw, AlertCircle, RefreshCw, SlidersHorizontal, Copy, CopyPlus,
   LogIn, LogOut, TrendingUp, Send, ChevronDown, ChevronUp, History, ArrowRight, ArrowLeftRight, CreditCard, ExternalLink, QrCode, Link2, DoorOpen, Car,
   Download, Upload, FileSpreadsheet, Wrench, Camera, Refrigerator, Bell, Gift, ListOrdered, Package, Layers, Unlink
@@ -3733,6 +3733,7 @@ export default function PmsCalendar(props?: {
   const [maintActionBusyId, setMaintActionBusyId] = useState<number | null>(null)
   const [undoingEarlyCheckoutId, setUndoingEarlyCheckoutId] = useState<number | string | null>(null)
   const [clearingFalseEarlyCheckoutId, setClearingFalseEarlyCheckoutId] = useState<number | string | null>(null)
+  const [togglingNoShowId, setTogglingNoShowId] = useState<number | string | null>(null)
 
   const handleToggleMaintenanceBlocker = async (issue: any) => {
     setMaintActionBusyId(issue.id)
@@ -13897,6 +13898,8 @@ export default function PmsCalendar(props?: {
           (!pFlat.checkoutDate || !selectedRes.checkoutDate || pFlat.checkoutDate <= selectedRes.checkoutDate)
         if ((prevStLower === "completed" || prevStLower === "checked_out") && isStillCheckedOut) {
           statusToSave = selectedRes.status
+        } else if (prevStLower === "no_show" || prevStLower === "noshow") {
+          statusToSave = "no_show"
         } else if (prevStLower === "in_house" || prevStLower === "hospedado" || prevStLower === "checkin") {
           statusToSave = selectedRes.status
         }
@@ -14913,6 +14916,88 @@ export default function PmsCalendar(props?: {
         description: err?.message || "Falha ao comunicar com o servidor.",
         variant: "destructive"
       })
+    }
+  }
+
+  const handleMarkNoShow = async (targetRes: any, options?: { closeModal?: boolean }) => {
+    if (!targetRes?.id) return
+    const codeLabel = targetRes.code || targetRes.reservationCode || `#${targetRes.id}`
+    const confirmed = window.confirm(
+      `Confirmar NO-SHOW para a reserva ${codeLabel} (${targetRes.guestName || "Hóspede"} • Flat ${targetRes.flatNumber || "-"})?\n\n• O valor financeiro/retenção será preservado na reserva.\n• Pendências de limpeza e cafés futuros desta reserva serão cancelados.\n• Nenhuma outra reserva do mesmo flat será afetada.`
+    )
+    if (!confirmed) return
+    setTogglingNoShowId(targetRes.id)
+    try {
+      const resp = await fetch(`/api/pms/reservations/${targetRes.id}/no-show`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source: "PMS Calendário" }),
+        credentials: "include"
+      })
+      const json = await resp.json().catch(() => ({}))
+      if (!resp.ok) throw new Error(json.error || "Falha ao registrar No-Show.")
+      if (json.reservation && selectedRes && String(selectedRes.id) === String(targetRes.id)) {
+        setSelectedRes(json.reservation)
+      }
+      toast({
+        title: "🚫 No-Show registrado!",
+        description: `A reserva ${codeLabel} foi marcada como No-Show com preservação financeira.`
+      })
+      setMobileCardResId(null)
+      await fetchData(false)
+      notifyCalendarUpdated()
+      if (options?.closeModal !== false) {
+        setResModalOpen(false)
+      }
+    } catch (err: any) {
+      toast({
+        title: "Erro ao marcar No-Show",
+        description: err?.message || "Tente novamente.",
+        variant: "destructive"
+      })
+    } finally {
+      setTogglingNoShowId(null)
+    }
+  }
+
+  const handleUndoNoShow = async (targetRes: any, options?: { closeModal?: boolean }) => {
+    if (!targetRes?.id) return
+    const codeLabel = targetRes.code || targetRes.reservationCode || `#${targetRes.id}`
+    const confirmed = window.confirm(
+      `Desfazer a marcação de NO-SHOW da reserva ${codeLabel} (${targetRes.guestName || "Hóspede"})?`
+    )
+    if (!confirmed) return
+    setTogglingNoShowId(targetRes.id)
+    try {
+      const resp = await fetch(`/api/pms/reservations/${targetRes.id}/undo-no-show`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source: "PMS Calendário" }),
+        credentials: "include"
+      })
+      const json = await resp.json().catch(() => ({}))
+      if (!resp.ok) throw new Error(json.error || "Falha ao desfazer No-Show.")
+      if (json.reservation && selectedRes && String(selectedRes.id) === String(targetRes.id)) {
+        setSelectedRes(json.reservation)
+      }
+      toast({
+        title: "↩️ No-Show desfeito!",
+        description: json.message || `Reserva ${codeLabel} restaurada com sucesso.`
+      })
+      setMobileCardResId(null)
+      await fetchData(false)
+      notifyCalendarUpdated()
+      if (options?.closeModal !== false) {
+        setResModalOpen(false)
+      }
+    } catch (err: any) {
+      toast({
+        title: "Erro ao desfazer No-Show",
+        description: err?.message || "Tente novamente.",
+        variant: "destructive"
+      })
+    } finally {
+      setTogglingNoShowId(null)
     }
   }
 
@@ -17054,8 +17139,13 @@ export default function PmsCalendar(props?: {
                           ? Array.from(new Set(resItem.dailyRates.map((d: any) => normalizeCalendarChannel(d.channel || resItem.channel)))) 
                           : [];
 
+                        const isNoShowRes = Boolean(
+                          String(resItem.status || "").toLowerCase() === "no_show" ||
+                          String(resItem.status || "").toLowerCase() === "noshow" ||
+                          resItem.noShow === true
+                        );
                         const isCheckingOutToday = resItem.checkoutDate === todayStr;
-                        const isCheckedOutToday = Boolean(
+                        const isCheckedOutToday = !isNoShowRes && Boolean(
                           resItem.isCheckedOutToday ||
                           (isCheckingOutToday && (
                             resItem.checkoutDone ||
@@ -17083,6 +17173,7 @@ export default function PmsCalendar(props?: {
                               >
                                 <div
                                   data-reservation-id={resItem.id}
+                                  data-no-show={isNoShowRes ? "true" : undefined}
                                   data-checked-out-today={isCheckedOutToday ? "true" : undefined}
                                   data-early-checkout={isEarlyCheckout ? "true" : undefined}
                                   data-overbooking-overlap={hasActiveOverlap ? "true" : undefined}
@@ -17096,7 +17187,9 @@ export default function PmsCalendar(props?: {
                                   }}
                                   onPointerDown={(e) => handleStartResDrag(resItem, flat, "move", e)}
                                   className={`rounded-xl select-none relative ${
-                                    isMensalista 
+                                    isNoShowRes
+                                      ? 'bg-slate-800/90 text-rose-100 border-2 border-dashed border-rose-400 shadow-xs opacity-80'
+                                      : isMensalista 
                                       ? 'bg-gradient-to-r from-purple-800 via-indigo-900 to-purple-800 text-white border-2 border-purple-300 shadow-md ring-2 ring-purple-500/80' 
                                       : isMultiChannel
                                       ? 'bg-slate-900 text-white border-2 border-indigo-400/80 shadow-md ring-1 ring-indigo-500/50'
@@ -17108,6 +17201,8 @@ export default function PmsCalendar(props?: {
                                   } ${
                                     hasActiveOverlap
                                       ? 'opacity-85 backdrop-blur-[1px] ring-2 ring-rose-500 border-2 border-rose-400 z-20 hover:z-40 hover:opacity-100'
+                                      : isNoShowRes
+                                      ? 'ring-1 ring-rose-500/70'
                                       : isEarlyCheckout
                                       ? 'ring-2 ring-amber-400 border-amber-300'
                                       : isCheckedOutToday
@@ -17124,7 +17219,7 @@ export default function PmsCalendar(props?: {
                                   } ${
                                     isLongPressActive ? 'ring-4 ring-indigo-400 ring-offset-2 scale-[1.04] shadow-2xl z-40 animate-pulse brightness-125' : ''
                                   }`}
-                                  title={`${hasActiveOverlap ? "🚨 CONFLITO DE OVERBOOKING NO FLAT • " : ""}${isEarlyCheckout ? `⚡ CHECK-OUT ANTECIPADO${resItem.earlyCheckoutTime ? ` ÀS ${resItem.earlyCheckoutTime}` : ""}${resItem.earlyCheckoutReportedBy ? ` (${resItem.earlyCheckoutReportedBy})` : ""} • ` : isCheckedOutToday ? `✓ CHECK-OUT REALIZADO${resItem.actualCheckoutTime ? ` ÀS ${resItem.actualCheckoutTime}` : ""} • ` : ""}${resItem.guestName}${formattedTotal ? ` • ${formattedTotal}` : ""} (${isMultiChannel ? "Multi-Canal: " + uniqueChannels.join("/") : (channelCfg?.label || resItem.channel)}) • Entrada: ${resItem.checkinDate} às ${cinTime} | Saída: ${resItem.checkoutDate} às ${coutTime}${resItem.originalCheckoutDate ? ` (Previsto originalmente até ${resItem.originalCheckoutDate})` : ""} • Toque para ver detalhes ou segure para mover`}
+                                  title={`${hasActiveOverlap ? "🚨 CONFLITO DE OVERBOOKING NO FLAT • " : ""}${isNoShowRes ? "🚫 NO-SHOW (NÃO COMPARECEU) • " : isEarlyCheckout ? `⚡ CHECK-OUT ANTECIPADO${resItem.earlyCheckoutTime ? ` ÀS ${resItem.earlyCheckoutTime}` : ""}${resItem.earlyCheckoutReportedBy ? ` (${resItem.earlyCheckoutReportedBy})` : ""} • ` : isCheckedOutToday ? `✓ CHECK-OUT REALIZADO${resItem.actualCheckoutTime ? ` ÀS ${resItem.actualCheckoutTime}` : ""} • ` : ""}${resItem.guestName}${formattedTotal ? ` • ${formattedTotal}` : ""} (${isMultiChannel ? "Multi-Canal: " + uniqueChannels.join("/") : (channelCfg?.label || resItem.channel)}) • Entrada: ${resItem.checkinDate} às ${cinTime} | Saída: ${resItem.checkoutDate} às ${coutTime}${resItem.originalCheckoutDate ? ` (Previsto originalmente até ${resItem.originalCheckoutDate})` : ""} • Toque para ver detalhes ou segure para mover`}
                                 >
                                   {/* Background Segmentado por Diária para Reservas Multi-Canal */}
                                   {isMultiChannel && (
@@ -17196,7 +17291,15 @@ export default function PmsCalendar(props?: {
 
                                   {/* Conteúdo Central com Nome, Valor e Diárias Contínuos */}
                                   <div className="relative z-10 flex items-center gap-1.5 min-w-0 w-full overflow-hidden whitespace-nowrap px-1 pointer-events-none select-none">
-                                    {isEarlyCheckout ? (
+                                    {isNoShowRes ? (
+                                      <span
+                                        data-no-show-badge="true"
+                                        title={`No-Show registrado${resItem.noShowBy ? ` por ${resItem.noShowBy}` : ""}`}
+                                        className="shrink-0 text-[9.5px] px-1.5 py-0.2 bg-rose-600 text-white border border-rose-300 font-black rounded shadow-xs flex items-center gap-0.5"
+                                      >
+                                        🚫 No-Show
+                                      </span>
+                                    ) : isEarlyCheckout ? (
                                       <span
                                         data-early-checkout-badge="true"
                                         title={`Check-out antecipado${resItem.earlyCheckoutTime ? ` às ${resItem.earlyCheckoutTime}` : ""}${resItem.earlyCheckoutReportedBy ? ` • Informado por ${resItem.earlyCheckoutReportedBy}` : ""}`}
@@ -21115,6 +21218,51 @@ export default function PmsCalendar(props?: {
                           </div>
                         )}
 
+                        {/* Banner de No-Show (quando marcada como não comparecimento) */}
+                        {selectedRes && (String(selectedRes.status || "").toLowerCase() === "no_show" || Boolean((selectedRes as any).noShow)) && (
+                          <div className="p-3.5 rounded-2xl border-2 border-rose-400/90 dark:border-rose-700 bg-rose-50/90 dark:bg-rose-950/40 space-y-2 shadow-2xs">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <Ban className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
+                                <span className="text-xs font-black text-rose-950 dark:text-rose-100 uppercase tracking-wide">
+                                  🚫 Reserva Marcada como No-Show
+                                </span>
+                              </div>
+                              <Badge className="bg-rose-700 text-white font-black text-[10px]">
+                                Não Compareceu
+                              </Badge>
+                            </div>
+                            <div className="text-[11px] text-rose-900 dark:text-rose-200 space-y-0.5 leading-relaxed">
+                              {((selectedRes as any).noShowBy || (selectedRes as any).noShowAt) && (
+                                <p>
+                                  <strong>Registrado por:</strong>{" "}
+                                  {(selectedRes as any).noShowBy || "Administrador"}
+                                  {(selectedRes as any).noShowAt ? ` em ${format(parseISO((selectedRes as any).noShowAt), "dd/MM/yyyy 'às' HH:mm")}` : ""}
+                                  {(selectedRes as any).noShowSource ? ` (${(selectedRes as any).noShowSource})` : ""}
+                                </p>
+                              )}
+                              <p className="text-[10.5px] text-rose-800/90 dark:text-rose-300/90">
+                                O valor financeiro foi preservado para cobrança/retenção de No-Show e o quarto foi liberado na governança sem gerar pendência de limpeza.
+                              </p>
+                            </div>
+                            {isAdmin && (
+                              <div className="pt-1 flex justify-end">
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={togglingNoShowId === selectedRes.id}
+                                  onClick={() => handleUndoNoShow(selectedRes, { closeModal: false })}
+                                  className="h-7 text-xs font-bold gap-1.5 bg-white dark:bg-slate-900 border-rose-400 text-rose-900 dark:text-rose-200 hover:bg-rose-100 dark:hover:bg-rose-900/50"
+                                >
+                                  <RotateCcw className={`w-3 h-3 ${togglingNoShowId === selectedRes.id ? "animate-spin" : ""}`} />
+                                  <span>{togglingNoShowId === selectedRes.id ? "Restaurando..." : "Desfazer No-Show"}</span>
+                                </Button>
+                              </div>
+                            )}
+                          </div>
+                        )}
+
                         {/* Banner de Check-out Antecipado & Ações Rápidas */}
                         {selectedRes && (
                           selectedRes.earlyCheckout ? (
@@ -24009,12 +24157,42 @@ export default function PmsCalendar(props?: {
                 </div>
               )}
 
-              <DialogFooter className="gap-2 justify-between pt-2">
+              <DialogFooter className="gap-2 justify-between pt-2 flex-wrap">
                 {selectedRes ? (
-                  <Button type="button" variant="destructive" size="sm" onClick={handleDeleteRes} className="font-semibold text-xs gap-1">
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span>{isPackageEditMode ? "Cancelar Reserva" : "Cancelar Reserva"}</span>
-                  </Button>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <Button type="button" variant="destructive" size="sm" onClick={handleDeleteRes} className="font-semibold text-xs gap-1">
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>{isPackageEditMode ? "Cancelar Reserva" : "Cancelar Reserva"}</span>
+                    </Button>
+                    {isAdmin && !isPackageEditMode && !["cancelada", "cancelled", "cancelado", "expirada", "pre_reserva"].includes(String(selectedRes.status || "").toLowerCase()) && (
+                      String(selectedRes.status || "").toLowerCase() === "no_show" || Boolean((selectedRes as any).noShow) ? (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={togglingNoShowId === selectedRes.id}
+                          onClick={() => handleUndoNoShow(selectedRes, { closeModal: false })}
+                          className="font-bold text-xs gap-1 rounded-xl border-rose-400 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/50 cursor-pointer"
+                        >
+                          <RotateCcw className={`w-3.5 h-3.5 ${togglingNoShowId === selectedRes.id ? "animate-spin" : ""}`} />
+                          <span>{togglingNoShowId === selectedRes.id ? "Restaurando..." : "Desfazer No-Show"}</span>
+                        </Button>
+                      ) : (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={togglingNoShowId === selectedRes.id}
+                          onClick={() => handleMarkNoShow(selectedRes, { closeModal: false })}
+                          title="Marcar No-Show: hóspede não compareceu (mantém valor financeiro e libera o quarto)"
+                          className="font-bold text-xs gap-1 rounded-xl border-[#C5A059] bg-[#091E26] text-[#E5C98B] hover:bg-[#0F3D4C] hover:text-white cursor-pointer"
+                        >
+                          <Ban className="w-3.5 h-3.5 text-rose-400" />
+                          <span>{togglingNoShowId === selectedRes.id ? "Registrando..." : "Marcar No-Show"}</span>
+                        </Button>
+                      )
+                    )}
+                  </div>
                 ) : resCreateMode === "simple" ? (
                   <Button
                     type="button"
@@ -24180,6 +24358,8 @@ export default function PmsCalendar(props?: {
                         const isCheckout = log.action === "checkout";
                         const isEarlyCheckoutLog = log.action === "early_checkout";
                         const isUndoEarlyCheckoutLog = log.action === "undo_early_checkout";
+                        const isNoShowLog = log.action === "no_show";
+                        const isUndoNoShowLog = log.action === "undo_no_show";
                         const isEarly = log.action === "early_checkin";
                         const isPortal = log.action === "portal_modify";
 
@@ -24213,6 +24393,16 @@ export default function PmsCalendar(props?: {
                           actionLabel = "Check-in Realizado";
                           dotColor = "bg-teal-500";
                           IconComp = LogIn;
+                        } else if (isNoShowLog) {
+                          badgeBg = "bg-rose-100 dark:bg-rose-950/60 text-rose-900 dark:text-rose-200 border-rose-400 dark:border-rose-700";
+                          actionLabel = "🚫 No-Show Registrado";
+                          dotColor = "bg-rose-600";
+                          IconComp = Ban;
+                        } else if (isUndoNoShowLog) {
+                          badgeBg = "bg-slate-100 dark:bg-slate-900 text-slate-800 dark:text-slate-200 border-slate-300 dark:border-slate-700";
+                          actionLabel = "↩️ No-Show Desfeito";
+                          dotColor = "bg-slate-500";
+                          IconComp = RotateCcw;
                         } else if (isEarlyCheckoutLog) {
                           badgeBg = "bg-amber-100 dark:bg-amber-950/60 text-amber-900 dark:text-amber-200 border-amber-400 dark:border-amber-700";
                           actionLabel = "⚡ Check-out Antecipado";

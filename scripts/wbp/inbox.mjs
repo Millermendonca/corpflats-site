@@ -1702,34 +1702,254 @@ export function isChannexPayload(rawPayload) {
  */
 export function resolveChannexOccupancyAndPets(room = {}, attrs = {}, roomGuests = [], otaCharges = []) {
   const safeInt = (val) => {
-    if (val === undefined || val === null || val === "") return null;
+    if (val === undefined || val === null || val === "" || typeof val === "boolean" || typeof val === "object") return null;
     const n = Number(val);
     return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
   };
+  const maxNonNull = (...vals) => {
+    let best = null;
+    for (const v of vals) {
+      if (v !== null && v !== undefined && Number.isFinite(v)) {
+        best = best === null ? v : Math.max(best, v);
+      }
+    }
+    return best;
+  };
+  const extractGuestArrayUniqueCount = (arr) => {
+    if (!Array.isArray(arr) || arr.length === 0) return 0;
+    const names = new Set();
+    let nonEmptyObjects = 0;
+    for (const g of arr) {
+      if (typeof g === "string") {
+        const s = g.trim().toLowerCase();
+        if (s) {
+          names.add(s);
+          nonEmptyObjects++;
+        }
+        continue;
+      }
+      if (!g || typeof g !== "object") continue;
+      const nm = String(
+        g.fullName ||
+        g.full_name ||
+        `${g.firstName || g.first_name || g.name || ""} ${g.lastName || g.last_name || g.surname || ""}`
+      )
+        .trim()
+        .toLowerCase();
+      if (nm) {
+        names.add(nm);
+        nonEmptyObjects++;
+      } else if (Object.keys(g).length > 0) {
+        nonEmptyObjects++;
+      }
+    }
+    return names.size > 0 ? names.size : nonEmptyObjects;
+  };
 
-  let rawMsg = attrs?.raw_message ?? room?.raw_message ?? null;
-  if (typeof rawMsg === "string" && rawMsg.trim().startsWith("{")) {
-    try {
-      rawMsg = JSON.parse(rawMsg);
-    } catch (_) {
+  const rawSource =
+    attrs?.raw_message ??
+    room?.raw_message ??
+    attrs?.meta?.raw_message ??
+    room?.meta?.raw_message ??
+    null;
+  const rawMessageMasked = typeof rawSource === "string" && /^\*+$/.test(rawSource.trim());
+  const rawMsgStr = typeof rawSource === "string" && !rawMessageMasked ? rawSource.trim() : "";
+  const hasRawMessage = Boolean(
+    !rawMessageMasked &&
+    ((rawSource && typeof rawSource === "object") || rawMsgStr.length > 0)
+  );
+
+  let rawMsg = rawMessageMasked ? null : rawSource;
+  let rawJsonParsed = Boolean(rawMsg && typeof rawMsg === "object");
+  if (typeof rawMsg === "string") {
+    let candidate = rawMsg.trim();
+    for (let pass = 0; pass < 2; pass++) {
+      if (typeof candidate !== "string") break;
+      const trimmed = candidate.trim();
+      if (!trimmed || (!trimmed.startsWith("{") && !trimmed.startsWith("[") && !trimmed.startsWith('"'))) {
+        break;
+      }
+      try {
+        candidate = JSON.parse(trimmed);
+      } catch (_) {
+        break;
+      }
+    }
+    if (candidate && typeof candidate === "object") {
+      rawMsg = candidate;
+      rawJsonParsed = true;
+    } else {
       rawMsg = null;
     }
   }
-  const rawRes = (rawMsg && typeof rawMsg === "object")
-    ? (rawMsg.reservation || rawMsg.booking || rawMsg)
-    : {};
-  const rawGuestDetails = (rawRes && typeof rawRes === "object" && rawRes.guest_details && typeof rawRes.guest_details === "object")
-    ? rawRes.guest_details
-    : ((rawMsg && typeof rawMsg === "object" && rawMsg.guest_details && typeof rawMsg.guest_details === "object") ? rawMsg.guest_details : {});
+
+  // Deep recursive walk on rawMsg + meta (skipping listing/capacity subtrees so person_capacity/max_guests/guests_included never leak)
+  const SKIP_SUBTREE_RE = /^(?:listing|listings|property|room_type|roomType|rate_plan|ratePlan|pricing_settings|pricingSettings|availability_settings|availabilitySettings|capacity|host|payout|fee|fees|taxes|cancellation|policy|policies)$/i;
+  const rawExtracted = {
+    adults: null,
+    children: null,
+    infants: null,
+    pets: null,
+    totalGuests: null,
+    extraGuestFee: 0
+  };
+  const visitedNodes = new WeakSet();
+  const inspectRawNode = (node, depth = 0, parentKey = "") => {
+    if (!node || typeof node !== "object" || depth > 6) return;
+    if (visitedNodes.has(node)) return;
+    visitedNodes.add(node);
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        if (item && typeof item === "object") inspectRawNode(item, depth + 1, parentKey);
+      }
+      return;
+    }
+
+    rawExtracted.adults = maxNonNull(
+      rawExtracted.adults,
+      safeInt(node.number_of_adults),
+      safeInt(node.adults),
+      safeInt(node.adult_count),
+      safeInt(node.adults_count),
+      safeInt(node.num_adults),
+      safeInt(node.adultCount)
+    );
+    rawExtracted.children = maxNonNull(
+      rawExtracted.children,
+      safeInt(node.number_of_children),
+      safeInt(node.children),
+      safeInt(node.child_count),
+      safeInt(node.children_count),
+      safeInt(node.num_children),
+      safeInt(node.childCount),
+      parentKey.toLowerCase() === "occupancy" && Array.isArray(node.ages) && node.ages.length > 0
+        ? node.ages.length
+        : null
+    );
+    rawExtracted.infants = maxNonNull(
+      rawExtracted.infants,
+      safeInt(node.number_of_infants),
+      safeInt(node.infants),
+      safeInt(node.infant_count),
+      safeInt(node.infants_count),
+      safeInt(node.num_infants),
+      safeInt(node.infantCount)
+    );
+    rawExtracted.pets = maxNonNull(
+      rawExtracted.pets,
+      safeInt(node.number_of_pets),
+      safeInt(node.pets),
+      safeInt(node.pet_count),
+      safeInt(node.pets_count),
+      safeInt(node.num_pets),
+      safeInt(node.petCount)
+    );
+    rawExtracted.totalGuests = maxNonNull(
+      rawExtracted.totalGuests,
+      safeInt(node.number_of_guests),
+      safeInt(node.guests_count),
+      safeInt(node.guest_count),
+      safeInt(node.total_guests),
+      safeInt(node.num_guests),
+      safeInt(node.guestCount),
+      safeInt(node.pax),
+      safeInt(node.guests),
+      Array.isArray(node.guests) && node.guests.length > 0 ? extractGuestArrayUniqueCount(node.guests) : null
+    );
+
+    const extraFeeCandidate =
+      node.extra_guest_fee ??
+      node.extra_person_fee ??
+      node.listing_extra_guest_fee ??
+      null;
+    if (extraFeeCandidate !== null && extraFeeCandidate !== undefined && extraFeeCandidate !== "") {
+      const feeNum = Number(String(extraFeeCandidate).replace(",", "."));
+      if (Number.isFinite(feeNum) && feeNum > rawExtracted.extraGuestFee) {
+        rawExtracted.extraGuestFee = feeNum;
+      }
+    }
+
+    for (const [k, v] of Object.entries(node)) {
+      if (!v || typeof v !== "object") continue;
+      if (SKIP_SUBTREE_RE.test(k)) continue;
+      inspectRawNode(v, depth + 1, k);
+    }
+  };
+
+  if (rawMsg && typeof rawMsg === "object") {
+    inspectRawNode(rawMsg, 0, "root");
+  }
+  if (attrs?.meta && typeof attrs.meta === "object") {
+    inspectRawNode(attrs.meta, 0, "meta");
+  }
+  if (room?.meta && typeof room.meta === "object") {
+    inspectRawNode(room.meta, 0, "room_meta");
+  }
+
+  // Regex fallback on raw_message string (XML, truncated JSON, escaped JSON, or key-value text)
+  if (rawMsgStr) {
+    const matchAllMaxInt = (str, rx) => {
+      let best = null;
+      let m;
+      while ((m = rx.exec(str)) !== null) {
+        const v = safeInt(m[1]);
+        if (v !== null) best = best === null ? v : Math.max(best, v);
+      }
+      return best;
+    };
+    rawExtracted.adults = maxNonNull(
+      rawExtracted.adults,
+      matchAllMaxInt(rawMsgStr, /["'\\]*(?:number_of_adults|adult_count|adults_count|num_adults)["'\\]*\s*[:=]\s*["'\\]*(\d+)/gi),
+      matchAllMaxInt(rawMsgStr, /<GuestCount\b[^>]*AgeQualifyingCode=["']10["'][^>]*Count=["'](\d+)["']/gi),
+      matchAllMaxInt(rawMsgStr, /<(?:number_of_adults|adults)>(\d+)<\/(?:number_of_adults|adults)>/gi)
+    );
+    rawExtracted.children = maxNonNull(
+      rawExtracted.children,
+      matchAllMaxInt(rawMsgStr, /["'\\]*(?:number_of_children|child_count|children_count|num_children)["'\\]*\s*[:=]\s*["'\\]*(\d+)/gi),
+      matchAllMaxInt(rawMsgStr, /<GuestCount\b[^>]*AgeQualifyingCode=["']8["'][^>]*Count=["'](\d+)["']/gi),
+      matchAllMaxInt(rawMsgStr, /<(?:number_of_children|children)>(\d+)<\/(?:number_of_children|children)>/gi)
+    );
+    rawExtracted.infants = maxNonNull(
+      rawExtracted.infants,
+      matchAllMaxInt(rawMsgStr, /["'\\]*(?:number_of_infants|infant_count|infants_count|num_infants)["'\\]*\s*[:=]\s*["'\\]*(\d+)/gi),
+      matchAllMaxInt(rawMsgStr, /<GuestCount\b[^>]*AgeQualifyingCode=["']7["'][^>]*Count=["'](\d+)["']/gi),
+      matchAllMaxInt(rawMsgStr, /<(?:number_of_infants|infants)>(\d+)<\/(?:number_of_infants|infants)>/gi)
+    );
+    rawExtracted.pets = maxNonNull(
+      rawExtracted.pets,
+      matchAllMaxInt(rawMsgStr, /["'\\]*(?:number_of_pets|pet_count|pets_count|num_pets)["'\\]*\s*[:=]\s*["'\\]*(\d+)/gi),
+      matchAllMaxInt(rawMsgStr, /<(?:number_of_pets|pets)>(\d+)<\/(?:number_of_pets|pets)>/gi)
+    );
+    rawExtracted.totalGuests = maxNonNull(
+      rawExtracted.totalGuests,
+      matchAllMaxInt(rawMsgStr, /["'\\]*(?:number_of_guests|guest_count|guests_count|total_guests|num_guests)["'\\]*\s*[:=]\s*["'\\]*(\d+)/gi),
+      matchAllMaxInt(rawMsgStr, /<(?:number_of_guests|guests)>(\d+)<\/(?:number_of_guests|guests)>/gi)
+    );
+    if (!rawJsonParsed) {
+      rawExtracted.adults = maxNonNull(
+        rawExtracted.adults,
+        matchAllMaxInt(rawMsgStr, /(?<![a-z_])["'\\]*adults["'\\]*\s*[:=]\s*["'\\]*(\d+)/gi)
+      );
+      rawExtracted.children = maxNonNull(
+        rawExtracted.children,
+        matchAllMaxInt(rawMsgStr, /(?<![a-z_])["'\\]*children["'\\]*\s*[:=]\s*["'\\]*(\d+)/gi)
+      );
+      rawExtracted.infants = maxNonNull(
+        rawExtracted.infants,
+        matchAllMaxInt(rawMsgStr, /(?<![a-z_])["'\\]*infants["'\\]*\s*[:=]\s*["'\\]*(\d+)/gi)
+      );
+      rawExtracted.totalGuests = maxNonNull(
+        rawExtracted.totalGuests,
+        matchAllMaxInt(rawMsgStr, /(?<![a-z_])["'\\]*guests["'\\]*\s*[:=]\s*["'\\]*(\d+)/gi)
+      );
+    }
+  }
 
   const roomOcc = room?.occupancy && typeof room.occupancy === "object" ? room.occupancy : {};
   const attrsOcc = attrs?.occupancy && typeof attrs.occupancy === "object" ? attrs.occupancy : {};
-  const rawOcc = (rawRes?.occupancy && typeof rawRes.occupancy === "object")
-    ? rawRes.occupancy
-    : ((rawMsg?.occupancy && typeof rawMsg.occupancy === "object") ? rawMsg.occupancy : {});
 
   const combinedNotes = [attrs?.notes, room?.notes, attrs?.special_requests, room?.special_requests]
-    .filter((s) => typeof s === "string" && s.trim())
+    .filter((s) => typeof s === "string" && s.trim() && !/^\*+$/.test(s.trim()))
     .join("\n");
 
   const matchNoteInt = (rx) => {
@@ -1737,61 +1957,59 @@ export function resolveChannexOccupancyAndPets(room = {}, attrs = {}, roomGuests
     return m ? safeInt(m[1]) : null;
   };
 
-  const notesAdults = matchNoteInt(/(?:number\s+of\s+adults|adults|adultos)\s*[:=]\s*(\d+)/i);
-  const notesChildren = matchNoteInt(/(?:number\s+of\s+children|children|crian[cç]as?)\s*[:=]\s*(\d+)/i);
-  const notesInfants = matchNoteInt(/(?:number\s+of\s+infants|infants|beb[eê]s?)\s*[:=]\s*(\d+)/i);
-  const notesTotalGuests = matchNoteInt(/(?:number\s+of\s+guests|total\s+guests|guests|h[oó]spedes)\s*[:=]\s*(\d+)/i);
-  const notesPets = matchNoteInt(/(?:number\s+of\s+pets|pets|animais(?:\s+de\s+estima[cç][aã]o)?|cachorros?)\s*[:=]\s*(\d+)/i);
+  const notesAdults = matchNoteInt(/(?<![a-z_])(?:number[\s_]+of[\s_]+adults|adults?|adultos?)\s*[:=]\s*(\d+)/i);
+  const notesChildren = matchNoteInt(/(?<![a-z_])(?:number[\s_]+of[\s_]+children|children|crian[cç]as?)\s*[:=]\s*(\d+)/i);
+  const notesInfants = matchNoteInt(/(?<![a-z_])(?:number[\s_]+of[\s_]+infants|infants|beb[eê]s?)\s*[:=]\s*(\d+)/i);
+  const notesTotalGuests = matchNoteInt(
+    /(?<!max\s)(?<!included\s)(?<!extra\s)(?<![a-z_])(?:number[\s_]+of[\s_]+guests|total[\s_]+guests|guests?[\s_]+count|qtd(?:e)?\s+(?:de\s+)?h[oó]spedes|n[uú]mero\s+de\s+h[oó]spedes|guests|h[oó]spedes)\s*[:=]\s*(\d+)/i
+  );
+  const notesPets = matchNoteInt(/(?<![a-z_])(?:number[\s_]+of[\s_]+pets|pets|animais(?:\s+de\s+estima[cç][aã]o)?|cachorros?)\s*[:=]\s*(\d+)/i);
   const notesPetFeeVal = (() => {
     const m = combinedNotes.match(/pet\s*fee\s*[:=]\s*(?:r\$\s*|\$\s*)?(\d+(?:[.,]\d+)?)/i);
     if (!m) return 0;
     const n = Number(String(m[1]).replace(",", "."));
     return Number.isFinite(n) && n > 0 ? n : 0;
   })();
+  const notesExtraGuestFeeVal = (() => {
+    const m = combinedNotes.match(/extra\s*(?:guest|person)\s*fee\s*[:=]\s*(?:r\$\s*|\$\s*)?(\d+(?:[.,]\d+)?)/i);
+    if (!m) return 0;
+    const n = Number(String(m[1]).replace(",", "."));
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  })();
 
-  const occAdults = safeInt(roomOcc.adults) ?? safeInt(attrsOcc.adults);
-  const occChildren = safeInt(roomOcc.children) ?? safeInt(attrsOcc.children);
-  const occInfants = safeInt(roomOcc.infants) ?? safeInt(attrsOcc.infants);
-  const occPets = safeInt(roomOcc.pets) ?? safeInt(attrsOcc.pets);
+  const occAdults = maxNonNull(safeInt(roomOcc.adults), safeInt(attrsOcc.adults));
+  const occChildren = maxNonNull(
+    safeInt(roomOcc.children),
+    safeInt(attrsOcc.children),
+    Array.isArray(roomOcc.ages) && roomOcc.ages.length > 0 ? roomOcc.ages.length : null,
+    Array.isArray(attrsOcc.ages) && attrsOcc.ages.length > 0 ? attrsOcc.ages.length : null
+  );
+  const occInfants = maxNonNull(safeInt(roomOcc.infants), safeInt(attrsOcc.infants));
+  const occPets = maxNonNull(safeInt(roomOcc.pets), safeInt(attrsOcc.pets));
 
-  const rawAdults =
-    safeInt(rawGuestDetails.number_of_adults) ??
-    safeInt(rawRes.number_of_adults) ??
-    safeInt(rawRes.adults) ??
-    safeInt(rawOcc.adults) ??
-    safeInt(rawMsg?.adults);
-  const rawChildren =
-    safeInt(rawGuestDetails.number_of_children) ??
-    safeInt(rawRes.number_of_children) ??
-    safeInt(rawRes.children) ??
-    safeInt(rawOcc.children) ??
-    safeInt(rawMsg?.children);
-  const rawInfants =
-    safeInt(rawGuestDetails.number_of_infants) ??
-    safeInt(rawRes.number_of_infants) ??
-    safeInt(rawRes.infants) ??
-    safeInt(rawOcc.infants) ??
-    safeInt(rawMsg?.infants);
-  const rawPets =
-    safeInt(rawGuestDetails.number_of_pets) ??
-    safeInt(rawRes.number_of_pets) ??
-    safeInt(rawRes.pets) ??
-    safeInt(rawOcc.pets) ??
-    safeInt(rawMsg?.number_of_pets) ??
-    safeInt(rawMsg?.pets);
-  const rawTotalGuests =
-    safeInt(rawRes.guests) ??
-    safeInt(rawRes.number_of_guests) ??
-    safeInt(rawMsg?.number_of_guests) ??
-    (typeof rawMsg?.guests === "number" ? safeInt(rawMsg.guests) : null);
+  const rawAdults = rawExtracted.adults;
+  const rawChildren = rawExtracted.children;
+  const rawInfants = rawExtracted.infants;
+  const rawPets = rawExtracted.pets;
+  const rawTotalGuests = rawExtracted.totalGuests;
 
-  const namedRoomGuestsCount = Array.isArray(roomGuests)
-    ? new Set(
-        roomGuests
-          .map((g) => String(g?.fullName || `${g?.firstName || ""} ${g?.lastName || ""}`).trim().toLowerCase())
-          .filter(Boolean)
-      ).size
-    : 0;
+  const effectiveRoomGuestsList =
+    Array.isArray(roomGuests) && roomGuests.length > 0
+      ? roomGuests
+      : (Array.isArray(room?.guests) ? room.guests : []);
+  const namedRoomGuestsCount = extractGuestArrayUniqueCount(effectiveRoomGuestsList);
+
+  const chargeList = Array.isArray(otaCharges) ? otaCharges : [];
+  const hasPositiveExtraGuestCharge = Boolean(
+    notesExtraGuestFeeVal > 0 ||
+    rawExtracted.extraGuestFee > 0 ||
+    chargeList.some(
+      (c) =>
+        c &&
+        Number(c.amount) > 0 &&
+        /extra[\s_-]*(?:guest|person)|h[oó]spede\s*extra|pessoa\s*extra/i.test(`${c.name || ""} ${c.type || ""}`)
+    )
+  );
 
   const hasAnyExplicitOccupancy =
     occAdults !== null || rawAdults !== null || notesAdults !== null ||
@@ -1808,7 +2026,8 @@ export function resolveChannexOccupancyAndPets(room = {}, attrs = {}, roomGuests
   const explicitTotalCandidates = [
     rawTotalGuests ?? 0,
     notesTotalGuests ?? 0,
-    namedRoomGuestsCount
+    namedRoomGuestsCount,
+    hasPositiveExtraGuestCharge ? 2 : 0
   ];
   const maxExplicitTotal = Math.max(0, ...explicitTotalCandidates);
   const currentSum = adults + children + infants;
@@ -1820,7 +2039,6 @@ export function resolveChannexOccupancyAndPets(room = {}, attrs = {}, roomGuests
   }
   const guestCount = Math.max(1, adults + children + infants);
 
-  const chargeList = Array.isArray(otaCharges) ? otaCharges : [];
   const petCharges = chargeList.filter((c) => c && /pet|animal|cachorr|dog/i.test(`${c.name || ""} ${c.type || ""}`));
   const otaPetFeeInclusive = Number(
     petCharges.filter((c) => c.isInclusive).reduce((sum, c) => sum + (Number(c.amount) || 0), 0).toFixed(2)
@@ -1835,6 +2053,36 @@ export function resolveChannexOccupancyAndPets(room = {}, attrs = {}, roomGuests
     petCount = 1;
   }
 
+  const occupancyMeta = {
+    roomOcc: {
+      adults: safeInt(roomOcc.adults),
+      children: safeInt(roomOcc.children),
+      infants: safeInt(roomOcc.infants)
+    },
+    attrsOcc: {
+      adults: safeInt(attrsOcc.adults),
+      children: safeInt(attrsOcc.children),
+      infants: safeInt(attrsOcc.infants)
+    },
+    rawOcc: {
+      adults: rawAdults,
+      children: rawChildren,
+      infants: rawInfants,
+      totalGuests: rawTotalGuests
+    },
+    notesOcc: {
+      adults: notesAdults,
+      children: notesChildren,
+      infants: notesInfants,
+      totalGuests: notesTotalGuests
+    },
+    namedRoomGuestsCount,
+    hasRawMessage,
+    rawMessageMasked,
+    hasPositiveExtraGuestCharge,
+    resolved: { adults, children, infants, guestCount }
+  };
+
   return {
     adults,
     children,
@@ -1843,7 +2091,8 @@ export function resolveChannexOccupancyAndPets(room = {}, attrs = {}, roomGuests
     hasPet: petCount > 0,
     petCount,
     otaPetFeeInclusive,
-    otaPetFeeExclusive
+    otaPetFeeExclusive,
+    occupancyMeta
   };
 }
 
@@ -2453,22 +2702,13 @@ export function normalizeChannexBookingRevision(rawPayload, db = null) {
       : Number((totalPrice * defaultCommPct).toFixed(2));
   const netAmount = Number((totalPrice - commissionAmount).toFixed(2));
 
-  // Total adults, children, infants & pets across rooms (resolved with full Channex + Airbnb raw_message + notes fallback)
-  const topLevelOccAndPets = resolveChannexOccupancyAndPets(primaryRoom, attrs, [], bookingLevelCharges);
-  const totalAdults =
-    rooms.reduce((sum, r) => sum + resolveChannexOccupancyAndPets(r, rooms.length === 1 ? attrs : {}, Array.isArray(r.guests) ? r.guests : [], []).adults, 0) ||
-    topLevelOccAndPets.adults;
-  const totalChildren =
-    rooms.reduce((sum, r) => sum + resolveChannexOccupancyAndPets(r, rooms.length === 1 ? attrs : {}, Array.isArray(r.guests) ? r.guests : [], []).children, 0) ||
-    topLevelOccAndPets.children;
-  const totalInfants =
-    rooms.reduce((sum, r) => sum + resolveChannexOccupancyAndPets(r, rooms.length === 1 ? attrs : {}, Array.isArray(r.guests) ? r.guests : [], []).infants, 0) ||
-    topLevelOccAndPets.infants;
-  const totalPetsCount =
-    Math.max(
-      rooms.reduce((sum, r) => sum + resolveChannexOccupancyAndPets(r, rooms.length === 1 ? attrs : {}, Array.isArray(r.guests) ? r.guests : [], []).petCount, 0),
-      topLevelOccAndPets.petCount
-    );
+  // Booking-level fallback occupancy & pets (used when rooms[] is empty and for booking-level pet signals)
+  const topLevelOccAndPets = resolveChannexOccupancyAndPets(
+    primaryRoom,
+    attrs,
+    Array.isArray(primaryRoom?.guests) ? primaryRoom.guests : [],
+    bookingLevelCharges
+  );
 
   if (rawPan && rawPan.length >= 12 && !rawPan.includes("*") && !rawPan.includes("•")) {
     try {
@@ -2581,9 +2821,11 @@ export function normalizeChannexBookingRevision(rawPayload, db = null) {
 
     const rOccAndPets = resolveChannexOccupancyAndPets(
       r,
-      rooms.length === 1 ? attrs : { raw_message: attrs.raw_message, notes: r.notes || "" },
+      rooms.length === 1
+        ? attrs
+        : { raw_message: r.raw_message ?? null, notes: r.notes || "", meta: r.meta ?? null },
       roomGuests,
-      [...rCharges, ...bookingLevelCharges]
+      rooms.length === 1 ? [...rCharges, ...bookingLevelCharges] : rCharges
     );
 
     return {
@@ -2611,6 +2853,7 @@ export function normalizeChannexBookingRevision(rawPayload, db = null) {
       petCount: rOccAndPets.petCount,
       otaPetFeeInclusive: rOccAndPets.otaPetFeeInclusive,
       otaPetFeeExclusive: rOccAndPets.otaPetFeeExclusive,
+      occupancyMeta: rOccAndPets.occupancyMeta,
       days: r.days || {},
       cleaningFee: rCleaningFee,
       cleaningFeeExclusive: rCleaningFeeExclusive,
@@ -2622,6 +2865,22 @@ export function normalizeChannexBookingRevision(rawPayload, db = null) {
   });
 
   const primaryNormalizedRoom = channexRooms[0] || null;
+  const totalAdults = channexRooms.length > 0
+    ? channexRooms.reduce((sum, rm) => sum + Number(rm.adults || 0), 0)
+    : topLevelOccAndPets.adults;
+  const totalChildren = channexRooms.length > 0
+    ? channexRooms.reduce((sum, rm) => sum + Number(rm.children || 0), 0)
+    : topLevelOccAndPets.children;
+  const totalInfants = channexRooms.length > 0
+    ? channexRooms.reduce((sum, rm) => sum + Number(rm.infants || 0), 0)
+    : topLevelOccAndPets.infants;
+  const totalGuestCount = channexRooms.length > 0
+    ? channexRooms.reduce((sum, rm) => sum + Math.max(1, Number(rm.guestCount || 1)), 0)
+    : topLevelOccAndPets.guestCount;
+  const totalPetsCount = Math.max(
+    channexRooms.reduce((sum, rm) => sum + Number(rm.petCount || 0), 0),
+    topLevelOccAndPets.petCount
+  );
   const totalCleaningFee = channexRooms.length > 0
     ? Number(channexRooms.reduce((sum, rm) => sum + Number(rm.cleaningFee || 0), 0).toFixed(2))
     : (includeBreakfast ? 0 : Number((bookingLevelCleaningInclusive + bookingLevelCleaningExclusive).toFixed(2)));
@@ -2687,7 +2946,8 @@ export function normalizeChannexBookingRevision(rawPayload, db = null) {
     adults: totalAdults,
     children: totalChildren,
     infants: totalInfants,
-    guestCount: Math.max(1, totalAdults + totalChildren + totalInfants),
+    guestCount: Math.max(1, totalGuestCount, totalAdults + totalChildren + totalInfants),
+    occupancyMeta: primaryNormalizedRoom?.occupancyMeta || topLevelOccAndPets.occupancyMeta || null,
     hasPet: totalPetsCount > 0 || Boolean(primaryNormalizedRoom?.hasPet),
     petCount: Math.max(totalPetsCount, Number(primaryNormalizedRoom?.petCount || 0)),
     otaPetFeeInclusive: primaryNormalizedRoom ? Number(primaryNormalizedRoom.otaPetFeeInclusive || 0) : topLevelOccAndPets.otaPetFeeInclusive,
@@ -3132,6 +3392,12 @@ export function routeToQuarantine({ db, booking, reason, reasonDetails = {}, ale
     nights: b.nights,
     adults: b.adults || 1,
     children: b.children || 0,
+    infants: b.infants || 0,
+    guestCount: Math.max(1, Number(b.guestCount || 0), (Number(b.adults) || 1) + (Number(b.children) || 0) + (Number(b.infants) || 0)),
+    hasPet: Boolean(b.hasPet || Number(b.petCount || 0) > 0),
+    petCount: Math.max(0, Number(b.petCount || 0)),
+    otaPetFeeInclusive: Number(b.otaPetFeeInclusive || 0),
+    occupancyMeta: b.occupancyMeta || null,
     totalPrice: b.totalPrice || 0,
     currency: b.currency || "BRL",
     commissionAmount: b.commissionAmount ?? null,
@@ -3485,6 +3751,8 @@ export function handleOtaModification({ db, normalized, alertsManager = null, op
               amount: normalized.totalPrice,
               adults: normalized.adults,
               children: normalized.children,
+              infants: normalized.infants || 0,
+              guestCount: normalized.guestCount,
               ratePlanId: normalized.ratePlanId,
               includeBreakfast: normalized.includeBreakfast
             }
@@ -3662,9 +3930,12 @@ export function handleOtaModification({ db, normalized, alertsManager = null, op
         if (spec.parentRatePlanId || normalized.parentRatePlanId) {
           r.parentRatePlanId = spec.parentRatePlanId || normalized.parentRatePlanId;
         }
-        r.guestCount = Number(spec.adults || 1) + Number(spec.children || 0);
         r.adults = Number(spec.adults || 1);
         r.children = Number(spec.children || 0);
+        r.infants = Number(spec.infants || 0);
+        r.guestCount = Math.max(1, Number(spec.guestCount || 0), r.adults + r.children + r.infants);
+        r.guestsCount = r.guestCount;
+        r.numGuests = r.guestCount;
         if (normalized.channexRevisionId) {
           r.channexRevisionId = normalized.channexRevisionId;
         }
@@ -3748,10 +4019,13 @@ export function handleOtaModification({ db, normalized, alertsManager = null, op
         const modExtraReqPhone = String(existing.requesterPhone || existing.requesterInfo?.whatsapp || normalized.guestPhone || "").trim();
         const modExtraReqName = String(existing.requesterName || existing.otaBookerName || normalized.guestName || "Solicitante").trim();
         const extraAdults = Number(spec.adults || 1);
+        const extraChildren = Number(spec.children || 0);
+        const extraInfants = Number(spec.infants || 0);
+        const extraTotalGuests = Math.max(1, Number(spec.guestCount || 0), extraAdults + extraChildren + extraInfants);
         const extraGuestsArr = [
           { index: 1, isMain: true, name: "", phone: "", email: "", cpf: "", document: "", informLater: true }
         ];
-        if (extraAdults >= 2) {
+        if (extraTotalGuests >= 2) {
           extraGuestsArr.push({ index: 2, isMain: false, name: "", phone: "", email: "", cpf: "", document: "", informLater: true });
         }
 
@@ -3774,7 +4048,7 @@ export function handleOtaModification({ db, normalized, alertsManager = null, op
                 requesterIsGuest1: false,
                 informGuestsLater: true,
                 guestPending: true,
-                guest2InformLater: extraAdults >= 2,
+                guest2InformLater: extraTotalGuests >= 2,
                 hideFinancialForGuest: true,
                 nfHideFromGuest: true,
                 requesterName: modExtraReqName,
@@ -3799,9 +4073,12 @@ export function handleOtaModification({ db, normalized, alertsManager = null, op
           ...(modPkgCode ? { guests: extraGuestsArr } : {}),
           checkinDate: spec.checkinDate,
           checkoutDate: spec.checkoutDate,
-          guestCount: Number(spec.adults || 1) + Number(spec.children || 0),
-          adults: Number(spec.adults || 1),
-          children: Number(spec.children || 0),
+          guestCount: extraTotalGuests,
+          guestsCount: extraTotalGuests,
+          numGuests: extraTotalGuests,
+          adults: extraAdults,
+          children: extraChildren,
+          infants: extraInfants,
           totalAmount: rTotal,
           dailyRate: spec.nights > 0 ? Number((rTotal / spec.nights).toFixed(2)) : rTotal,
           paidAmount: isPropertyCollect ? 0 : rTotal,
@@ -4732,8 +5009,23 @@ export async function processIncomingOTA(rawPayload, options = {}) {
             checkoutDate: normalized.checkoutDate,
             nights: normalized.nights,
             amount: normalized.totalPrice,
-            adults: normalized.adults,
-            children: normalized.children,
+            adults: firstChannexRoom?.adults ?? normalized.adults,
+            children: firstChannexRoom?.children ?? normalized.children ?? 0,
+            infants: firstChannexRoom?.infants ?? normalized.infants ?? 0,
+            guestCount:
+              firstChannexRoom?.guestCount ??
+              normalized.guestCount ??
+              Math.max(
+                1,
+                Number(firstChannexRoom?.adults ?? normalized.adults ?? 1) +
+                  Number(firstChannexRoom?.children ?? normalized.children ?? 0) +
+                  Number(firstChannexRoom?.infants ?? normalized.infants ?? 0)
+              ),
+            hasPet: Boolean(firstChannexRoom?.hasPet ?? normalized.hasPet),
+            petCount: Number(firstChannexRoom?.petCount ?? normalized.petCount ?? 0),
+            otaPetFeeInclusive: Number(firstChannexRoom?.otaPetFeeInclusive ?? normalized.otaPetFeeInclusive ?? 0),
+            otaPetFeeExclusive: Number(firstChannexRoom?.otaPetFeeExclusive ?? normalized.otaPetFeeExclusive ?? 0),
+            occupancyMeta: firstChannexRoom?.occupancyMeta ?? normalized.occupancyMeta ?? null,
             ratePlanId: normalized.ratePlanId,
             parentRatePlanId: normalized.parentRatePlanId || null,
             otaReservationCode: normalized.otaReservationCode || null,
@@ -5011,10 +5303,11 @@ export async function processIncomingOTA(rawPayload, options = {}) {
     const rAdultsCount = Math.max(1, Number(roomSpec.adults || 1));
     const rChildrenCount = Math.max(0, Number(roomSpec.children || 0));
     const rInfantsCount = Math.max(0, Number(roomSpec.infants || 0));
-    const rTotalGuestsCount = Math.max(1, Number(roomSpec.guestCount || (rAdultsCount + rChildrenCount + rInfantsCount)));
+    const rTotalGuestsCount = Math.max(1, Number(roomSpec.guestCount || 0), rAdultsCount + rChildrenCount + rInfantsCount);
     const rPetCount = Math.max(0, Number(roomSpec.petCount ?? (i === 0 ? normalized.petCount : 0) ?? 0));
     const rHasPet = Boolean(roomSpec.hasPet || rPetCount > 0 || (i === 0 && normalized.hasPet));
     const rOtaPetFeeInclusive = Number(roomSpec.otaPetFeeInclusive ?? (i === 0 ? normalized.otaPetFeeInclusive : 0) ?? 0);
+    const rOccupancyMeta = roomSpec.occupancyMeta || (i === 0 ? normalized.occupancyMeta : null) || null;
 
     // Em reservas multi-flat OTA, só pré-preenche nome do hóspede se a OTA trouxe um nome distinto por quarto;
     // caso contrário, marca como pendente de identificação pelo Solicitante via Portal do Pacote (/solicitante/PKG-...).
@@ -5050,7 +5343,7 @@ export async function processIncomingOTA(rawPayload, options = {}) {
             document: "",
             informLater: pkgInformGuestsLater
           },
-          ...(rAdultsCount >= 2
+          ...(rTotalGuestsCount >= 2
             ? [
                 {
                   index: 2,
@@ -5085,7 +5378,7 @@ export async function processIncomingOTA(rawPayload, options = {}) {
             requesterIsGuest1: false,
             informGuestsLater: pkgInformGuestsLater,
             guestPending: true,
-            guest2InformLater: rAdultsCount >= 2,
+            guest2InformLater: rTotalGuestsCount >= 2,
             hideFinancialForGuest: true,
             nfHideFromGuest: true,
             requesterName: otaRequesterName,
@@ -5128,6 +5421,7 @@ export async function processIncomingOTA(rawPayload, options = {}) {
       adults: rAdultsCount,
       children: rChildrenCount,
       infants: rInfantsCount,
+      otaOccupancyMeta: rOccupancyMeta,
       hasPet: rHasPet,
       petCount: rHasPet ? Math.max(1, rPetCount) : 0,
       totalAmount: rTotal,
@@ -5180,7 +5474,7 @@ export async function processIncomingOTA(rawPayload, options = {}) {
         {
           timestamp: new Date().toISOString(),
           action: "OTA_BOOKING_IMPORTED",
-          details: `Reserva importada via ${normalized.provider === "channex" ? "Channex.io" : "WebBookingPro"} (${normalized.channel.toUpperCase()})${isMultiRoom ? ` como Pacote Multi-Flat ${otaPackageCode} (${i + 1}/${allocatedFlats.length}, solicitante: ${otaRequesterName})` : ""}. Flat ${rFlatNumber} alocado via Fair-Share (${rTwoSingleBeds ? "2 Camas de Solteiro" : "Flat Queen"}). PaymentCollect=${normalized.paymentCollect}.`
+          details: `Reserva importada via ${normalized.provider === "channex" ? "Channex.io" : "WebBookingPro"} (${normalized.channel.toUpperCase()})${isMultiRoom ? ` como Pacote Multi-Flat ${otaPackageCode} (${i + 1}/${allocatedFlats.length}, solicitante: ${otaRequesterName})` : ""}. Flat ${rFlatNumber} alocado via Fair-Share (${rTwoSingleBeds ? "2 Camas de Solteiro" : "Flat Queen"}). Ocupação=${rTotalGuestsCount} (${rAdultsCount}A/${rChildrenCount}C/${rInfantsCount}B${rOccupancyMeta ? ` | roomOcc=${rOccupancyMeta.roomOcc?.adults ?? "-"} attrsOcc=${rOccupancyMeta.attrsOcc?.adults ?? "-"} rawMsg=${rOccupancyMeta.hasRawMessage ? (rOccupancyMeta.rawOcc?.totalGuests ?? rOccupancyMeta.rawOcc?.adults ?? "ok") : (rOccupancyMeta.rawMessageMasked ? "masked" : "none")}` : ""}). PaymentCollect=${normalized.paymentCollect}.`
         }
       ]
     };

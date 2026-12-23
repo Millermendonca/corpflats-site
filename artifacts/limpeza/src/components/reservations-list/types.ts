@@ -118,8 +118,13 @@ export interface UnifiedReservationRow {
     | "checked_out"
     | "quarantine"
     | "expirada"
+    | "no_show"
     | "cancelada"
     | string;
+  noShow?: boolean;
+  noShowAt?: string | null;
+  noShowBy?: string | null;
+  noShowReason?: string | null;
   isCheckedIn: boolean;
   checkoutDone: boolean;
   earlyCheckout: boolean;
@@ -293,6 +298,11 @@ export const STATUS_BADGE_MAP: Record<string, { label: string; className: string
     label: "Expirada",
     className:
       "bg-orange-50 text-orange-700 border-orange-200 dark:bg-orange-950/40 dark:text-orange-300 dark:border-orange-800",
+  },
+  no_show: {
+    label: "🚫 No-Show",
+    className:
+      "bg-rose-700 text-white border-rose-800 dark:bg-rose-700 dark:text-white dark:border-rose-600 font-bold",
   },
   cancelada: {
     label: "Cancelada",

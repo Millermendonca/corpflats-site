@@ -1366,8 +1366,9 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
             String(zm.hasAttachment || "").toLowerCase() === "true"
         ),
         receivedTimeMs: Number(zm.receivedTime || 0) || undefined,
-        b2bCancelProcessed: Boolean(existingMsg?.b2bCancelProcessed || existingMsg?.b2bCancelled),
+        b2bCancelProcessed: Boolean(existingMsg?.b2bCancelProcessed || existingMsg?.b2bCancelled || existingMsg?.b2bCancelApprovalPending),
         b2bCancelled: Boolean(existingMsg?.b2bCancelled),
+        b2bCancelApprovalPending: Boolean(existingMsg?.b2bCancelApprovalPending),
         b2bParseAttempts: Number(existingMsg?.b2bParseAttempts || 0),
         b2bLastParseAt: existingMsg?.b2bLastParseAt || null,
         b2bAiAttempted: Boolean(existingMsg?.b2bAiAttempted),
@@ -1417,7 +1418,7 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
       const isB2bCancellationCandidate =
         mapped.direction === "inbound" &&
         !isNonB2bSystemOrMarketing &&
-        (previewIntent.isCancellation || /cancel/i.test(mapped.subject || ""));
+        (previewIntent.isCancellation || previewIntent.requiresApproval || /cancel/i.test(mapped.subject || ""));
 
       let alreadyCancelEvaluated =
         mapped.b2bCancelProcessed ||
@@ -1426,7 +1427,7 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
       // Se um e-mail recente (<24h) foi carimbado antes sem ter cancelado a reserva (ex: número 252xxxxx não extraído na versão anterior),
       // permite reavaliação cirúrgica SOMENTE se ele casar diretamente com uma reserva ainda ativa no banco (sem risco de spam sem correspondência).
       let isActiveMatchRetry = false;
-      if (isB2bCancellationCandidate && alreadyCancelEvaluated && !mapped.b2bCancelled && !isStaleHistoricalEmail && previewIntent.isCancellation) {
+      if (isB2bCancellationCandidate && alreadyCancelEvaluated && !mapped.b2bCancelled && !mapped.b2bCancelApprovalPending && !isStaleHistoricalEmail && previewIntent.isCancellation) {
         const retryMatch = matchReservationForCancellation(db, messagePreview);
         if (
           retryMatch.matched &&
@@ -1439,10 +1440,11 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
         }
       }
 
-      if (isB2bCancellationCandidate && alreadyCancelEvaluated && previewIntent.isCancellation) {
-        // Garante que e-mail de cancelamento já processado (ex: via webhook segundos antes) nunca caia no parser de voucher
+      if (isB2bCancellationCandidate && alreadyCancelEvaluated && (previewIntent.isCancellation || previewIntent.requiresApproval)) {
+        // Garante que e-mail de cancelamento (ou solicitação pendente de aprovação) já processado nunca caia no parser de voucher
         mapped.b2bCancelProcessed = true;
-        mapped.b2bCancelled = true;
+        if (previewIntent.isCancellation) mapped.b2bCancelled = true;
+        if (previewIntent.requiresApproval) mapped.b2bCancelApprovalPending = true;
         mapped.b2bParsed = true;
       }
 
@@ -1452,6 +1454,9 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
           mapped.b2bCancelProcessed = true;
           if (previewIntent.isCancellation) {
             mapped.b2bCancelled = true;
+            mapped.b2bParsed = true;
+          } else if (previewIntent.requiresApproval) {
+            mapped.b2bCancelApprovalPending = true;
             mapped.b2bParsed = true;
           }
           markProcessedZohoB2bCancelKey(db, [zId, cancelSig]);
@@ -1526,9 +1531,13 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
             b2bCancelProcessedMutated = true;
 
             const fullIntent = detectB2bEmailIntent(emailCancelData);
-            if (fullIntent.isCancellation) {
+            if (fullIntent.isCancellation || fullIntent.requiresApproval) {
               mapped.b2bParsed = true;
-              mapped.b2bCancelled = true;
+              if (fullIntent.isCancellation) {
+                mapped.b2bCancelled = true;
+              } else if (fullIntent.requiresApproval) {
+                mapped.b2bCancelApprovalPending = true;
+              }
               const preMatch = matchReservationForCancellation(db, emailCancelData);
               const isExplicitB2bSender = fromLower.includes("b2breservas");
               // Na sincronização passiva de caixa de entrada, só executa se casar com reserva do PMS ou vier do portal B2B Reservas
@@ -1536,7 +1545,7 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
                 const cancelRes = await executeAutonomousB2bCancellation(db, emailCancelData, {
                   saveDatabase
                 });
-                if (cancelRes.cancelled) {
+                if (cancelRes.cancelled || cancelRes.requiresApproval) {
                   addedOrUpdated++;
                 }
               }
@@ -1551,7 +1560,9 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
         mapped.direction === "inbound" &&
         !isNonB2bSystemOrMarketing &&
         !mapped.b2bCancelled &&
+        !mapped.b2bCancelApprovalPending &&
         !previewIntent.isCancellation &&
+        !previewIntent.requiresApproval &&
         !isB2bCancellationCandidate &&
         (fromLower.includes("b2breservas") ||
           Boolean(subjResNum) ||
@@ -1642,6 +1653,7 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
 
       const needsB2bParse =
         !mapped.b2bCancelled &&
+        !mapped.b2bCancelApprovalPending &&
         !isKnownCancelledB2b &&
         !hasTerminalB2bReservation &&
         !exhaustedParseRetries &&
@@ -1735,10 +1747,14 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
             from: mapped.fromEmail
           });
 
-          // Proteção contra cancelamentos em respostas/encaminhamentos ("Re: Confirmação de Reserva") cujo comando só aparece no corpo/PDF
-          if (postFetchIntent.isCancellation) {
+          // Proteção contra cancelamentos (ou solicitações pendentes de aprovação) em respostas/encaminhamentos ("Re: Confirmação de Reserva") cujo comando só aparece no corpo/PDF
+          if (postFetchIntent.isCancellation || postFetchIntent.requiresApproval) {
             mapped.b2bCancelProcessed = true;
-            mapped.b2bCancelled = true;
+            if (postFetchIntent.isCancellation) {
+              mapped.b2bCancelled = true;
+            } else if (postFetchIntent.requiresApproval) {
+              mapped.b2bCancelApprovalPending = true;
+            }
             mapped.b2bParsed = true;
             mapped.b2bAiAttempted = true;
             markProcessedZohoB2bCancelKey(db, [zId, cancelSig]);
@@ -1759,7 +1775,7 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
                 },
                 { saveDatabase }
               );
-              if (cancelRes.cancelled) addedOrUpdated++;
+              if (cancelRes.cancelled || cancelRes.requiresApproval) addedOrUpdated++;
             }
           } else {
             const hasPayloadToParse = Boolean(combinedRawText || fetchedHtml || attachmentPdfBuffers.length > 0);
@@ -2964,6 +2980,7 @@ export async function getWebmailMessageDetail(db, saveDatabase, messageId, optio
   if (
     !detailAlreadyParsed &&
     !target.b2bCancelled &&
+    !target.b2bCancelApprovalPending &&
     target.direction === "inbound" &&
     !isNonB2bSystemSender(target.fromEmail) &&
     (String(target.fromEmail || "").toLowerCase().includes("b2breservas") ||
@@ -3002,15 +3019,17 @@ export async function getWebmailMessageDetail(db, saveDatabase, messageId, optio
       from: target.fromEmail || ""
     });
 
-    if (detailIntent.isCancellation) {
-      target.b2bCancelled = true;
+    if (detailIntent.isCancellation || detailIntent.requiresApproval) {
+      if (detailIntent.isCancellation) target.b2bCancelled = true;
+      if (detailIntent.requiresApproval) target.b2bCancelApprovalPending = true;
       target.b2bParsed = true;
       target.b2bAiAttempted = true;
       markProcessedZohoB2bParsedKey(db, [target.id]);
       markProcessedZohoB2bAiKey(db, [target.id]);
       const cached = (db.zohoMessagesCache || []).find(c => c.id === target.id);
       if (cached) {
-        cached.b2bCancelled = true;
+        if (detailIntent.isCancellation) cached.b2bCancelled = true;
+        if (detailIntent.requiresApproval) cached.b2bCancelApprovalPending = true;
         cached.b2bParsed = true;
         cached.b2bAiAttempted = true;
         cacheMutated = true;
@@ -9345,7 +9364,7 @@ export async function repairIncompleteB2bReservations(db, saveDatabase) {
     // 1. Procura mensagem original correspondente em db.zohoMessagesCache (máx 1 mensagem mais relevante)
     if (resNum && Array.isArray(db.zohoMessagesCache)) {
       const candidateMsgs = db.zohoMessagesCache.filter(m => {
-        if (!m || m.direction === "outbound" || m.folder === "sent" || m.b2bCancelled) return false;
+        if (!m || m.direction === "outbound" || m.folder === "sent" || m.b2bCancelled || m.b2bCancelApprovalPending) return false;
         const hay = `${m.subject || ""} ${m.snippet || ""} ${m.bodyHtml || ""}`;
         if (!hay.includes(resNum)) return false;
         return !/cancelamento|cancelada|cancelled/i.test(String(m.subject || ""));
@@ -9744,7 +9763,7 @@ export async function handleZohoIncomingWebhook(db, saveDatabase, payload = {}) 
   let directCancelResult = null;
   const intent = detectB2bEmailIntent(emailData);
 
-  if (intent.isCancellation) {
+  if (intent.isCancellation || intent.requiresApproval) {
     if (!hasProcessedZohoB2bCancelKey(db, webhookCancelKeys)) {
       markProcessedZohoB2bCancelKey(db, webhookCancelKeys);
       if (webhookZId) {
@@ -9853,8 +9872,10 @@ export async function handleZohoIncomingWebhook(db, saveDatabase, payload = {}) 
     ok: true,
     synced: syncRes?.synced || 0,
     directIngestedReservation: directIngest?.reservation?.code || null,
-    directCancelledReservation: directCancelResult?.reservationCode || null,
+    directCancelledReservation: directCancelResult?.cancelled ? (directCancelResult?.reservationCode || null) : null,
     directCancelled: directCancelResult?.cancelled || false,
+    directCancelApprovalPending: Boolean(directCancelResult?.requiresApproval),
+    directCancelApprovalReservation: directCancelResult?.requiresApproval ? (directCancelResult?.reservationCode || null) : null,
     lastWebhookAt: nowIso
   };
 }

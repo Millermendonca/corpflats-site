@@ -30,6 +30,7 @@ import {
   Layers,
   Unlink,
   AlertTriangle,
+  Ban,
 } from "lucide-react";
 import {
   Sheet,
@@ -68,6 +69,8 @@ interface ReservationQuickDrawerProps {
   onQuickCheckin: (row: UnifiedReservationRow) => Promise<void>;
   onQuickCheckout: (row: UnifiedReservationRow) => Promise<void>;
   onUndoCheckout: (row: UnifiedReservationRow) => Promise<void>;
+  onMarkNoShow?: (row: UnifiedReservationRow) => Promise<void>;
+  onUndoNoShow?: (row: UnifiedReservationRow) => Promise<void>;
   onLocateInMap: (row: UnifiedReservationRow) => void;
   onOpenInternalChat: (row: UnifiedReservationRow) => void;
   onTriggerQuickMessage: (row: UnifiedReservationRow, qm: WhatsAppQuickMessage) => void;
@@ -100,6 +103,8 @@ export const ReservationQuickDrawer: React.FC<ReservationQuickDrawerProps> = ({
   onQuickCheckin,
   onQuickCheckout,
   onUndoCheckout,
+  onMarkNoShow,
+  onUndoNoShow,
   onLocateInMap,
   onOpenInternalChat,
   onTriggerQuickMessage,
@@ -199,7 +204,7 @@ export const ReservationQuickDrawer: React.FC<ReservationQuickDrawerProps> = ({
   const isActivePmsRow =
     row.sourceType === "pms" &&
     !row.isRoomMoveHistoricalSegment &&
-    !["cancelada", "expirada", "quarantine"].includes(row.canonicalStatus);
+    !["cancelada", "expirada", "no_show", "quarantine"].includes(row.canonicalStatus);
 
   const handleResendComm = async (commId: string | number) => {
     setResendingCommId(commId);
@@ -493,7 +498,7 @@ export const ReservationQuickDrawer: React.FC<ReservationQuickDrawerProps> = ({
               </Button>
             )}
 
-            {row.checkoutDone && (
+            {row.checkoutDone && row.canonicalStatus !== "no_show" && (
               <Button
                 variant="outline"
                 size="sm"
@@ -512,6 +517,49 @@ export const ReservationQuickDrawer: React.FC<ReservationQuickDrawerProps> = ({
                 Desfazer Saída
               </Button>
             )}
+
+            {row.sourceType === "pms" && row.canonicalStatus === "no_show" && onUndoNoShow && (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={busyOp}
+                onClick={async () => {
+                  setBusyOp(true);
+                  try {
+                    await onUndoNoShow(row);
+                  } finally {
+                    setBusyOp(false);
+                  }
+                }}
+                className="h-7 text-xs font-bold gap-1 rounded-lg border-rose-400 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/50"
+              >
+                <RotateCcw className="w-3 h-3" />
+                Desfazer No-Show
+              </Button>
+            )}
+
+            {row.sourceType === "pms" &&
+              !["cancelada", "expirada", "pre_reserva", "no_show", "quarantine"].includes(row.canonicalStatus) &&
+              onMarkNoShow && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={busyOp}
+                  onClick={async () => {
+                    setBusyOp(true);
+                    try {
+                      await onMarkNoShow(row);
+                    } finally {
+                      setBusyOp(false);
+                    }
+                  }}
+                  title="Marcar No-Show (mantém valor financeiro e libera quarto na governança)"
+                  className="h-7 text-xs font-bold gap-1 rounded-lg border-[#C5A059] bg-[#091E26] text-[#E5C98B] hover:bg-[#0F3D4C] hover:text-white"
+                >
+                  <Ban className="w-3 h-3 text-rose-400" />
+                  Marcar No-Show
+                </Button>
+              )}
           </div>
 
           {confirmDetach && row.packageCode && onDetachFromPackage && (

@@ -4350,11 +4350,28 @@ export function handleInformCheckout(dbOrArgs, argsOrDb = {}, optionalPhone = ""
 
   // 3. Atualiza reserva ativa se houver
   if (matchedRes) {
+    const prevStWa = String(matchedRes.status || "").toLowerCase().trim();
+    if (prevStWa && prevStWa !== "completed" && prevStWa !== "checked_out") {
+      matchedRes.previousStatus = matchedRes.status;
+    }
     matchedRes.status = "completed";
     matchedRes.checkoutDone = true;
     matchedRes.checkoutMethod = matchedRes.checkoutMethod ? `${matchedRes.checkoutMethod} + whatsapp_guest` : "whatsapp_guest";
-    matchedRes.actualCheckoutAt = matchedRes.actualCheckoutAt || now;
-    matchedRes.actualCheckoutTime = matchedRes.actualCheckoutTime || getBrasiliaDateParts().timeStr;
+    matchedRes.actualCheckoutAt = now;
+    matchedRes.actualCheckoutTime = getBrasiliaDateParts().timeStr;
+    matchedRes.expiresAt = null;
+    matchedRes.reminderAt = null;
+    delete matchedRes.expiredAt;
+    delete matchedRes.expiredWhatsappSentAt;
+    if (matchedRes.checkoutDate && String(matchedRes.checkoutDate).trim().slice(0, 10) > todayStr) {
+      matchedRes.originalCheckoutDate = matchedRes.originalCheckoutDate || matchedRes.checkoutDate;
+      matchedRes.previousCheckoutDate = matchedRes.previousCheckoutDate || matchedRes.checkoutDate;
+      matchedRes.earlyCheckout = true;
+      matchedRes.earlyCheckoutDate = todayStr;
+      matchedRes.earlyCheckoutTime = matchedRes.earlyCheckoutTime || matchedRes.actualCheckoutTime;
+      matchedRes.earlyCheckoutAt = matchedRes.earlyCheckoutAt || now;
+      matchedRes.checkoutDate = todayStr;
+    }
     matchedRes.updatedAt = now;
     if (typeof globalThis.runCheckoutAutoBillingAndNfse === "function") {
       Promise.resolve(globalThis.runCheckoutAutoBillingAndNfse(matchedRes, { triggerSource: "whatsapp_guest" })).catch(e => {

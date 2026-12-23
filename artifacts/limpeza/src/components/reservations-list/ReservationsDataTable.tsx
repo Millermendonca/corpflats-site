@@ -31,6 +31,7 @@ import {
   AlertTriangle,
   Users,
   Layers,
+  Ban,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -92,6 +93,8 @@ interface ReservationsDataTableProps {
   onQuickCheckin: (row: UnifiedReservationRow) => Promise<void>;
   onQuickCheckout: (row: UnifiedReservationRow) => Promise<void>;
   onUndoCheckout: (row: UnifiedReservationRow) => Promise<void>;
+  onMarkNoShow?: (row: UnifiedReservationRow) => Promise<void>;
+  onUndoNoShow?: (row: UnifiedReservationRow) => Promise<void>;
   onLocateInMap: (row: UnifiedReservationRow) => void;
   onOpenInternalChat: (row: UnifiedReservationRow) => void;
   onOpenExternalWa: (row: UnifiedReservationRow) => void;
@@ -138,6 +141,8 @@ export const ReservationsDataTable: React.FC<ReservationsDataTableProps> = ({
   onQuickCheckin,
   onQuickCheckout,
   onUndoCheckout,
+  onMarkNoShow,
+  onUndoNoShow,
   onLocateInMap,
   onOpenInternalChat,
   onOpenExternalWa,
@@ -596,7 +601,8 @@ export const ReservationsDataTable: React.FC<ReservationsDataTableProps> = ({
 
                 const isCancelledOrExpired =
                   row.canonicalStatus === "cancelada" ||
-                  row.canonicalStatus === "expirada";
+                  row.canonicalStatus === "expirada" ||
+                  row.canonicalStatus === "no_show";
 
                 const isArrivingToday =
                   row.checkinDate === todayStr && !isCancelledOrExpired;
@@ -1282,7 +1288,7 @@ export const ReservationsDataTable: React.FC<ReservationsDataTableProps> = ({
                               </DropdownMenuItem>
                             )}
 
-                            {row.sourceType === "pms" && row.checkoutDone && (
+                            {row.sourceType === "pms" && row.checkoutDone && row.canonicalStatus !== "no_show" && (
                               <>
                                 <DropdownMenuSeparator />
                                 <DropdownMenuItem
@@ -1294,6 +1300,34 @@ export const ReservationsDataTable: React.FC<ReservationsDataTableProps> = ({
                                 </DropdownMenuItem>
                               </>
                             )}
+
+                            {row.sourceType === "pms" && row.canonicalStatus === "no_show" && onUndoNoShow && (
+                              <>
+                                <DropdownMenuSeparator />
+                                <DropdownMenuItem
+                                  onClick={() => onUndoNoShow(row)}
+                                  className="text-xs font-semibold text-rose-700 dark:text-rose-300 gap-2 cursor-pointer"
+                                >
+                                  <RotateCcw className="w-3.5 h-3.5" />
+                                  Desfazer No-Show
+                                </DropdownMenuItem>
+                              </>
+                            )}
+
+                            {row.sourceType === "pms" &&
+                              !["cancelada", "expirada", "pre_reserva", "no_show", "quarantine"].includes(row.canonicalStatus) &&
+                              onMarkNoShow && (
+                                <>
+                                  <DropdownMenuSeparator />
+                                  <DropdownMenuItem
+                                    onClick={() => onMarkNoShow(row)}
+                                    className="text-xs font-semibold text-rose-700 dark:text-rose-300 gap-2 cursor-pointer"
+                                  >
+                                    <Ban className="w-3.5 h-3.5" />
+                                    Marcar No-Show
+                                  </DropdownMenuItem>
+                                </>
+                              )}
                           </DropdownMenuContent>
                         </DropdownMenu>
                       </div>

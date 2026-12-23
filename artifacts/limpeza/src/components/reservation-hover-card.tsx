@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button"
 import { useToast } from "@/hooks/use-toast"
 import { 
   MessageCircle, MessageSquare, Phone, ExternalLink, Copy, CopyPlus, Check, Coffee, DoorOpen, FileText,
-  Users, Calendar, Eye, Building2, X, Zap, SlidersHorizontal, RefreshCw, RotateCcw, CreditCard, ArrowLeftRight
+  Users, Calendar, Eye, Building2, X, Zap, SlidersHorizontal, RefreshCw, RotateCcw, CreditCard, ArrowLeftRight, Ban
 } from "lucide-react"
 import { format, parseISO, differenceInDays } from "date-fns"
 import { ptBR } from "date-fns/locale"
@@ -65,6 +65,10 @@ const STATUS_MAP: Record<string, { label: string; className: string }> = {
   checked_out: { 
     label: "✓ Check-out Realizado", 
     className: "bg-emerald-600 text-white border-emerald-700 dark:bg-emerald-600 dark:text-white dark:border-emerald-500 font-black shadow-2xs" 
+  },
+  no_show: {
+    label: "🚫 No-Show",
+    className: "bg-rose-700 text-white border-rose-800 dark:bg-rose-700 dark:text-white dark:border-rose-600 font-black shadow-2xs"
   },
   cancelada: { 
     label: "Cancelada", 
@@ -308,16 +312,23 @@ export function ReservationHoverCard({
     ? `R$ ${resTotal.toLocaleString("pt-BR", { minimumFractionDigits: resTotal % 1 !== 0 ? 2 : 0, maximumFractionDigits: 2 })}` 
     : null
 
-  const isCheckoutCompleted = Boolean(
+  const isNoShow = Boolean(
+    String(resItem.status || "").toLowerCase() === "no_show" ||
+    String(resItem.status || "").toLowerCase() === "noshow" ||
+    resItem.noShow === true
+  )
+  const isCheckoutCompleted = !isNoShow && Boolean(
     resItem.isCheckedOutToday ||
     resItem.checkoutDone ||
     resItem.status === "completed" ||
     resItem.status === "checked_out" ||
     resItem.actualCheckoutAt
   )
-  const statusCfg = isCheckoutCompleted
-    ? STATUS_MAP.completed
-    : (STATUS_MAP[resItem.status] || STATUS_MAP.confirmada)
+  const statusCfg = isNoShow
+    ? STATUS_MAP.no_show
+    : isCheckoutCompleted
+      ? STATUS_MAP.completed
+      : (STATUS_MAP[resItem.status] || STATUS_MAP.confirmada)
   const originUrl = typeof window !== "undefined" ? window.location.origin : "https://corpflats.com.br"
   const portalUrl = `${originUrl}/minha-reserva/${resItem.code || resItem.id}`
   const pkgReqTok = String(resItem.requesterPortalToken || "").trim()
@@ -704,7 +715,20 @@ export function ReservationHoverCard({
             </div>
           )}
 
-          {resItem.earlyCheckout ? (
+          {isNoShow ? (
+            <div className="mt-1.5 flex flex-col gap-0.5 px-2.5 py-1.5 bg-rose-50 dark:bg-rose-950/60 border border-rose-300 dark:border-rose-700 rounded-lg text-rose-900 dark:text-rose-100 text-[10.5px] font-bold shadow-2xs">
+              <div className="flex items-center gap-1.5">
+                <Ban className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400 shrink-0" />
+                <span>🚫 No-Show Registrado (Hóspede não compareceu)</span>
+              </div>
+              {(resItem.noShowBy || resItem.noShowAt) && (
+                <span className="text-[10px] font-medium text-rose-800/90 dark:text-rose-200/90 pl-5">
+                  {resItem.noShowBy ? <>Por: <strong>{resItem.noShowBy}</strong></> : null}
+                  {resItem.noShowAt ? ` • ${format(parseISO(resItem.noShowAt), "dd/MM 'às' HH:mm")}` : ""}
+                </span>
+              )}
+            </div>
+          ) : resItem.earlyCheckout ? (
             <div className="mt-1.5 flex flex-col gap-1 px-2.5 py-1.5 bg-amber-50 dark:bg-amber-950/60 border border-amber-400 dark:border-amber-700 rounded-lg text-amber-950 dark:text-amber-100 text-[10.5px] font-bold shadow-2xs">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 min-w-0">

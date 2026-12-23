@@ -1455,6 +1455,7 @@ app.post("/api/cleaning/assignments/:requestId/no-show", (req, res) => {
   }
 
   const now = new Date().toISOString();
+  const actorName = userAuth.name || userAuth.username || "Administrador";
   const flat = db.flats.find(f => f.id === item.flatId);
   const fNum = flat ? flat.number : (item.flatNumber || String(item.flatId));
 
@@ -1465,32 +1466,141 @@ app.post("/api/cleaning/assignments/:requestId/no-show", (req, res) => {
   item.pendingObservation = "No Show - Quarto não utilizado / Limpo";
   item.updatedAt = now;
 
-  // Atualiza também a reserva no PMS para status no_show para não gerar pendência de limpeza
-  const resMatches = (db.reservations || []).filter(r =>
+  // Atualiza APENAS a reserva de saída/hospedada vinculada a este card de limpeza —
+  // NUNCA atinge a reserva que está fazendo check-in na mesma data (r.checkinDate === item.requestDate).
+  const inactiveForNoShow = new Set(["cancelada", "cancelado", "cancelled", "expirada", "pre_reserva", "pendente"]);
+  const activeFlatRes = (db.reservations || []).filter(r =>
+    r &&
+    !r.isRoomMoveHistoricalSegment &&
     (r.flatId === item.flatId || String(r.flatNumber) === String(fNum)) &&
-    (r.checkoutDate === item.requestDate || r.checkinDate === item.requestDate || (r.checkinDate <= item.requestDate && r.checkoutDate >= item.requestDate)) &&
-    r.status !== "cancelada"
+    !inactiveForNoShow.has(String(r.status || "").toLowerCase().trim())
   );
-  for (const r of resMatches) {
-    r.status = "no_show";
-    r.checkoutDone = true;
-    r.updatedAt = now;
+
+  let targetReservations = [];
+  if (item.checkoutReservationId || item.checkoutReservationCode) {
+    const exactCode = String(item.checkoutReservationCode || "").trim().toUpperCase();
+    const exactMatch = activeFlatRes.find(r =>
+      (item.checkoutReservationId && Number(r.id) === Number(item.checkoutReservationId)) ||
+      (exactCode && String(r.code || r.reservationCode || "").trim().toUpperCase() === exactCode)
+    );
+    if (exactMatch) targetReservations = [exactMatch];
   }
+
+  if (targetReservations.length === 0) {
+    // Fallback seguro: apenas reservas cujo check-in ocorreu ESTRITAMENTE ANTES da data do card
+    // (excluindo quem está chegando hoje em item.requestDate!)
+    const departingCandidates = activeFlatRes.filter(r =>
+      r.checkinDate &&
+      r.checkoutDate &&
+      r.checkinDate < item.requestDate &&
+      r.checkoutDate >= item.requestDate
+    );
+    const normGuest = (v) =>
+      String(v || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim();
+    const leavingNorm = normGuest(item.leavingGuest);
+    if (departingCandidates.length > 1 && leavingNorm) {
+      const byGuest = departingCandidates.filter(r => {
+        const rn = normGuest(r.guestName);
+        return rn && (rn === leavingNorm || rn.includes(leavingNorm) || leavingNorm.includes(rn));
+      });
+      if (byGuest.length > 0) targetReservations = [byGuest[0]];
+    }
+    if (targetReservations.length === 0 && departingCandidates.length > 0) {
+      const exactCheckoutDay = departingCandidates.find(r => r.checkoutDate === item.requestDate);
+      targetReservations = [exactCheckoutDay || departingCandidates[0]];
+    }
+  }
+
+  const affectedCodes = [];
+  const affectedIds = [];
+  for (const r of targetReservations) {
+    const prevStatus = r.status || "confirmada";
+    if (String(prevStatus).toLowerCase() !== "no_show") {
+      r.previousStatus = prevStatus;
+    }
+    r.status = "no_show";
+    r.noShow = true;
+    r.noShowAt = now;
+    r.noShowBy = actorName;
+    r.noShowSource = "Governança (Dashboard)";
+    r.checkoutDone = false;
+    r.updatedAt = now;
+    const resCode = r.code || r.reservationCode || `RES-${fNum}-${r.id}`;
+    affectedCodes.push(resCode);
+    affectedIds.push(r.id);
+
+    ensureReservationAuditLogs(r);
+    addReservationAuditLog(r, {
+      action: "no_show",
+      actor: {
+        id: userAuth.id || null,
+        name: actorName,
+        role: userAuth.role || "admin",
+        type: "user"
+      },
+      source: "Governança (Dashboard)",
+      description: `Reserva marcada como No-Show por ${actorName} via card de governança #${item.id} (Flat ${fNum}, data ${item.requestDate}).`,
+      changes: [
+        { field: "status", label: "Status da Reserva", oldValue: prevStatus, newValue: "no_show" }
+      ]
+    });
+
+    // Cancela apenas pedidos de café pendentes/futuros desta reserva específica
+    if (Array.isArray(db.breakfastOrders)) {
+      for (const o of db.breakfastOrders) {
+        if (!o || o.manuallyReactivated || o.status === "ready" || o.status === "delivered" || o.status === "cancelled") continue;
+        const matchOrder =
+          (o.reservationId && Number(o.reservationId) === Number(r.id)) ||
+          (o.reservationCode && String(o.reservationCode).trim().toUpperCase() === String(resCode).trim().toUpperCase());
+        if (matchOrder) {
+          o.status = "cancelled";
+          o.cancelReason = "Reserva marcada como No-Show no calendário do hotel";
+          o.updatedAt = now;
+        }
+      }
+    }
+  }
+
+  logAuditEvent({
+    level: "info",
+    category: "reservation",
+    action: "RESERVATION_MARKED_NO_SHOW",
+    actor: { id: userAuth.id || null, name: actorName, role: userAuth.role || "admin" },
+    source: "cleaning_dashboard",
+    details: {
+      requestId: item.id,
+      flatId: item.flatId,
+      flatNumber: fNum,
+      requestDate: item.requestDate,
+      reservationIds: affectedIds,
+      reservationCodes: affectedCodes
+    }
+  });
 
   createNotification({
     category: "checkout",
     title: `🚫 No Show registrado no Flat ${fNum}`,
-    message: `Reserva marcada como No Show pelo Administrador. Quarto liberado e considerado limpo.`,
+    message: `Reserva${affectedCodes.length > 0 ? ` (${affectedCodes.join(", ")})` : ""} marcada como No Show por ${actorName}. Quarto liberado e considerado limpo.`,
     severity: "info",
-    metadata: { flatId: item.flatId, flatNumber: fNum, status: "no_show" },
+    metadata: {
+      flatId: item.flatId,
+      flatNumber: fNum,
+      status: "no_show",
+      actorName,
+      reservationIds: affectedIds,
+      reservationCodes: affectedCodes
+    },
     targetUrl: "/dashboard"
   });
 
-  saveDatabase();
+  if (typeof invalidateRequestsForDateCache === "function") invalidateRequestsForDateCache();
+  saveDatabase("cleaning_no_show");
 
   res.json({
     ...item,
     flatNumber: fNum,
+    affectedReservationIds: affectedIds,
+    affectedReservationCodes: affectedCodes,
     message: "No Show registrado com sucesso. Quarto liberado!"
   });
 });
@@ -4224,9 +4334,27 @@ app.post("/api/wbp/quarantine/:id/resolve", async (req, res) => {
         guestPhone: item.guestPhone || matchedCrmGuest?.phone || matchedCrmGuest?.whatsapp || "",
         checkinDate: item.checkinDate,
         checkoutDate: item.checkoutDate,
-        guestCount: (item.adults || 1) + (item.children || 0),
-        adults: item.adults || 1,
-        children: item.children || 0,
+        guestCount: Math.max(
+          1,
+          Number(item.guestCount || 0),
+          (Number(item.adults) || 1) + (Number(item.children) || 0) + (Number(item.infants) || 0)
+        ),
+        guestsCount: Math.max(
+          1,
+          Number(item.guestCount || 0),
+          (Number(item.adults) || 1) + (Number(item.children) || 0) + (Number(item.infants) || 0)
+        ),
+        numGuests: Math.max(
+          1,
+          Number(item.guestCount || 0),
+          (Number(item.adults) || 1) + (Number(item.children) || 0) + (Number(item.infants) || 0)
+        ),
+        adults: Number(item.adults) || 1,
+        children: Number(item.children) || 0,
+        infants: Number(item.infants) || 0,
+        hasPet: Boolean(item.hasPet || Number(item.petCount || 0) > 0),
+        petCount: Math.max(0, Number(item.petCount || 0)),
+        otaOccupancyMeta: item.occupancyMeta || null,
         totalAmount: totalGross,
         dailyRate: item.nights > 0 ? Number((totalGross / item.nights).toFixed(2)) : totalGross,
         dailyRates: Array.isArray(item.dailyRates) ? item.dailyRates : [],
@@ -4662,6 +4790,8 @@ app.get("/api/wbp/inbox", (req, res) => {
       const planName = isComCafe ? "Com café" : "Sem café";
       const adultsNum = Number(norm.adults || 2);
       const childrenNum = Number(norm.children || 0);
+      const infantsNum = Number(norm.infants || 0);
+      const resolvedInboxGuestCount = Math.max(1, Number(norm.guestCount || 0), adultsNum + childrenNum + infantsNum);
 
       return {
         ...entry,
@@ -4683,9 +4813,10 @@ app.get("/api/wbp/inbox", (req, res) => {
         planId,
         planName,
         ratePlan: planId,
-        guestCount: adultsNum + childrenNum,
+        guestCount: resolvedInboxGuestCount,
         adults: adultsNum,
         children: childrenNum,
+        infants: infantsNum,
         totalGrossAmount: total,
         totalNetAmount: net,
         totalPrice: total,
@@ -4725,6 +4856,8 @@ app.get("/api/wbp/inbox", (req, res) => {
         const planName = isComCafe ? "Com café" : "Sem café";
         const adultsNum = Number(q.adults || 2);
         const childrenNum = Number(q.children || 0);
+        const infantsNum = Number(q.infants || 0);
+        const resolvedQuarGuestCount = Math.max(1, Number(q.guestCount || 0), adultsNum + childrenNum + infantsNum);
         const diagMsg = q.reasonDetails?.message || "";
 
         return {
@@ -4747,9 +4880,10 @@ app.get("/api/wbp/inbox", (req, res) => {
           planId,
           planName,
           ratePlan: planId,
-          guestCount: adultsNum + childrenNum,
+          guestCount: resolvedQuarGuestCount,
           adults: adultsNum,
           children: childrenNum,
+          infants: infantsNum,
           totalGrossAmount: total,
           totalNetAmount: net,
           totalPrice: total,
@@ -50938,7 +51072,10 @@ export function sweepExpiredPreReservations(targetDb = db, saveFn = saveDatabase
   };
 
   // 0a. Auto-cura de pré-reservas já expiradas que foram contaminadas por sincronização de check-out da governança
-  // (ex: RES-509-0716 que teve status sobrescrito de "expirada" para "completed" / checkoutDone = true no dia do check-out)
+  // (ex: RES-509-0716 que teve status sobrescrito de "expirada" para "completed" / checkoutDone = true no dia do check-out),
+  // protegendo integralmente reservas reais com pagamento, check-in físico/digital, FNRH, pagamento no check-in,
+  // check-out legítimo de hóspede/recepção/portaria ou consumo de frigobar, e curando falsas expirações de estadias reais.
+  const todayBrForSweep = getExecutionDateStr(nowIso);
   for (const r of targetDb.reservations) {
     if (!r) continue;
     const isKnownExpiredBruno509 = (
@@ -50954,6 +51091,151 @@ export function sweepExpiredPreReservations(targetDb = db, saveFn = saveDatabase
       }
     }
     const hasExpiredAuditLog = Boolean(rAuditLogs.some(l => l && l.action === "expired"));
+    const latestExpiredRefTs = [String(r.expiredAt || ""), latestExpiredAuditTs].filter(Boolean).sort().slice(-1)[0] || "";
+    const rStLower = String(r.status || "").toLowerCase().trim();
+    const rPayStLower = String(r.paymentStatus || "").toLowerCase().trim();
+    const rPrevStLower = String(r.previousStatus || "").toLowerCase().trim();
+    const checkoutMethodLower = String(r.checkoutMethod || "").toLowerCase();
+
+    const hasPhysicalOrDigitalCheckin = Boolean(
+      r.actualCheckinAt ||
+      r.actualCheckinTime ||
+      r.checkedInAt ||
+      r.checkinDone ||
+      r.checkedIn ||
+      r.guestSelfCheckin ||
+      r.guestArrived ||
+      r.arrivedAt ||
+      r.keyDelivered ||
+      r.accessLiberated ||
+      r.doorPasswordSent ||
+      r.fnhrCompleted ||
+      r.preCheckinCompleted ||
+      r.hasPreCheckin ||
+      r.fnrhSignedAt ||
+      r.fnrhDocumentUuid ||
+      r.fnrhPdfUrl ||
+      r.hadCompletedCheckinBefore ||
+      (Array.isArray(r.guests) &&
+        r.guests.some(g =>
+          g && (
+            g.hasCompletedCheckin ||
+            g.hadCompletedCheckinBefore ||
+            g.entryAuthorized ||
+            g.checkinCompletedAt ||
+            g.fnrhSignedAt ||
+            g.fnrhDocumentUuid ||
+            String(g.status || "").toUpperCase() === "CHECKED_IN"
+          )
+        ))
+    );
+    const hasRealHumanOrGuestCheckout = Boolean(
+      r.digitalCheckoutAt ||
+      /link_digital|whatsapp_guest|portaria_whatsapp|reception_pms|reception_tablet|pms_edit|minibar_portal|room_transfer/.test(checkoutMethodLower)
+    );
+    const rCodeUpperSweep = String(r.code || r.reservationCode || "").trim().toUpperCase();
+    const rIdStrSweep = r.id !== undefined && r.id !== null ? String(r.id) : "";
+    const hasSentCheckoutWaInHistory = Boolean(
+      (rCodeUpperSweep || rIdStrSweep) &&
+      Array.isArray(targetDb.whatsappHistory) &&
+      targetDb.whatsappHistory.some(h => {
+        if (!h) return false;
+        const hSt = String(h.status || "").toLowerCase();
+        if (!["sent", "delivered", "read", "success"].includes(hSt)) return false;
+        if (h.triggerEvent !== "checkout_completed" && h.triggerEvent !== "on_checkout") return false;
+        const hCode = String(h.reservationCode || "").trim().toUpperCase();
+        const hId = h.reservationId !== undefined && h.reservationId !== null ? String(h.reservationId) : "";
+        return (rCodeUpperSweep && hCode === rCodeUpperSweep) || (rIdStrSweep && (hId === rIdStrSweep || hCode === rIdStrSweep));
+      })
+    );
+    const hasMinibarActivity = Boolean(
+      (Array.isArray(targetDb.minibarOrders) && targetDb.minibarOrders.some(o =>
+        o && o.paymentStatus !== "cancelado" && (
+          (r.code && o.reservationCode === r.code) ||
+          (r.id && String(o.reservationId) === String(r.id))
+        )
+      )) ||
+      (Array.isArray(targetDb.minibarInspections) && targetDb.minibarInspections.some(i =>
+        i && !i.isSkipMark && !i.isCourtesyCorrectionOnly && (
+          (r.code && i.reservationCode === r.code) ||
+          (r.id && String(i.reservationId) === String(r.id))
+        )
+      ))
+    );
+    const isCollectAtCheckinOrProperty = Boolean(
+      r.collectAtCheckin === true ||
+      String(r.paymentCollect || "").toLowerCase().trim() === "property" ||
+      r.isMonthlyGuest === true
+    );
+    const isPaid =
+      rPayStLower === "pago_total" ||
+      rPayStLower === "pago" ||
+      rPayStLower === "paid" ||
+      rPayStLower === "sinal_pago" ||
+      rPayStLower === "parcial" ||
+      Number(r.paidAmount) > 0.01 ||
+      Number(r.amountPaid) > 0.01 ||
+      (Array.isArray(r.payments) && r.payments.some(p => p && Number(p.amount) > 0.01)) ||
+      Boolean(r.actualCheckinAt) ||
+      Boolean(r._earlyCheckoutUndone) ||
+      rStLower === "in_house" ||
+      rStLower === "hospedado" ||
+      rStLower === "checkin" ||
+      rStLower === "checked_in" ||
+      (typeof isFaturadoBoletoReservation === "function" && isFaturadoBoletoReservation(r)) ||
+      (typeof hasRealPaymentEvidence === "function" && hasRealPaymentEvidence(r));
+
+    const wasReactivatedAfterExpire = Boolean(
+      r.reactivatedAt &&
+      (!r.expiredAt || String(r.reactivatedAt) > String(r.expiredAt)) &&
+      (!latestExpiredAuditTs || String(r.reactivatedAt) >= latestExpiredAuditTs)
+    );
+    const wasManuallyConfirmedAfterExpire = Boolean(
+      rAuditLogs.some(l => {
+        if (!l || l.action === "expired") return false;
+        const lTs = String(l.timestamp || "");
+        if (latestExpiredRefTs && lTs && lTs < latestExpiredRefTs) return false;
+        const isHumanOrManual = l.actor?.type === "user" || l.actor?.type === "staff" || /edi[çc][ãa]o manual|manual|reativ|confirm|check-?in/i.test(String(l.source || ""));
+        if (!isHumanOrManual) return false;
+        const statusChange = Array.isArray(l.changes) && l.changes.some(c => {
+          if (!c || c.field !== "status") return false;
+          const nv = String(c.newValue || "").toLowerCase().trim();
+          return nv === "confirmada" || nv === "confirmed" || nv === "in_house" || nv === "hospedado";
+        });
+        return statusChange || l.action === "confirmed" || l.action === "reactivated" || l.action === "checkin_performed";
+      })
+    );
+
+    // Auto-cura reversa: se uma reserva REALMENTE ocupada ou com check-out real acabou sendo rebaixada
+    // indevidamente para "expirada" no ciclo anterior, restaura imediatamente para não sumir do PMS/Anserve.
+    const rCinSweep = String(r.checkinDate || "").trim().slice(0, 10);
+    const rCoutSweep = String(r.earlyCheckoutDate || r.checkoutDate || "").trim().slice(0, 10);
+    if (
+      rStLower === "expirada" &&
+      !isKnownExpiredBruno509 &&
+      (!rCinSweep || rCinSweep <= todayBrForSweep) &&
+      (hasPhysicalOrDigitalCheckin || hasRealHumanOrGuestCheckout || hasSentCheckoutWaInHistory || hasMinibarActivity || wasReactivatedAfterExpire || wasManuallyConfirmedAfterExpire)
+    ) {
+      const shouldBeCompleted = Boolean(
+        hasRealHumanOrGuestCheckout ||
+        hasSentCheckoutWaInHistory ||
+        (rCoutSweep && rCoutSweep <= todayBrForSweep && (hasPhysicalOrDigitalCheckin || hasMinibarActivity))
+      );
+      r.status = shouldBeCompleted ? "completed" : "confirmada";
+      if (shouldBeCompleted) {
+        r.checkoutDone = true;
+      }
+      r.expiresAt = null;
+      r.reminderAt = null;
+      delete r.expiredAt;
+      delete r.expiredWhatsappSentAt;
+      r.reactivatedAt = r.reactivatedAt || nowIso;
+      r._autoHealedOccupiedExpiredAt = nowIso;
+      r.updatedAt = nowIso;
+      expiredCount++;
+      continue;
+    }
+
     const hadExpiredEvidence = Boolean(
       isKnownExpiredBruno509 ||
       r.expiredAt ||
@@ -50964,45 +51246,32 @@ export function sweepExpiredPreReservations(targetDb = db, saveFn = saveDatabase
       hasExpiredAuditLog
     );
     if (!hadExpiredEvidence) continue;
-    const latestExpiredRefTs = [String(r.expiredAt || ""), latestExpiredAuditTs].filter(Boolean).sort().slice(-1)[0] || "";
-    const wasReactivatedAfterExpire = Boolean(
-      r.reactivatedAt &&
-      (!r.expiredAt || String(r.reactivatedAt) > String(r.expiredAt)) &&
-      (!latestExpiredAuditTs || String(r.reactivatedAt) >= latestExpiredAuditTs)
-    );
     if (wasReactivatedAfterExpire) continue;
-    const wasManuallyConfirmedAfterExpire = Boolean(
-      !r.expiredAt &&
-      rAuditLogs.some(l => {
-        if (!l || l.action === "expired") return false;
-        const lTs = String(l.timestamp || "");
-        if (latestExpiredRefTs && lTs && lTs < latestExpiredRefTs) return false;
-        const isHumanOrManual = l.actor?.type === "user" || /edi[çc][ãa]o manual|manual|reativ|confirm/i.test(String(l.source || ""));
-        if (!isHumanOrManual) return false;
-        const statusChange = Array.isArray(l.changes) && l.changes.some(c => {
-          if (!c || c.field !== "status") return false;
-          const nv = String(c.newValue || "").toLowerCase().trim();
-          return nv === "confirmada" || nv === "confirmed" || nv === "in_house" || nv === "hospedado";
-        });
-        return statusChange || l.action === "confirmed" || l.action === "reactivated";
-      })
-    );
-    if (wasManuallyConfirmedAfterExpire) continue;
+    if (!r.expiredAt && wasManuallyConfirmedAfterExpire) continue;
+    if (!isKnownExpiredBruno509 && wasManuallyConfirmedAfterExpire) continue;
+
     const rChan = String(r.channel || "").toLowerCase();
     const isOtaOrB2b = rChan.includes("booking") || rChan.includes("airbnb") || rChan.includes("b2b") || Boolean(r.b2bReservationNumber);
     if (isOtaOrB2b) continue;
-    const isPaid = r.paymentStatus === "pago_total" ||
-      r.paymentStatus === "pago" ||
-      Number(r.paidAmount) > 0 ||
-      Boolean(r.actualCheckinAt) ||
-      Boolean(r._earlyCheckoutUndone) ||
-      r.status === "in_house" ||
-      r.status === "hospedado" ||
-      (typeof isFaturadoBoletoReservation === "function" && isFaturadoBoletoReservation(r)) ||
-      (typeof hasRealPaymentEvidence === "function" && hasRealPaymentEvidence(r));
-    if (isPaid) continue;
 
-    const rStLower = String(r.status || "").toLowerCase().trim();
+    const wasConfirmedBeforeCheckout = Boolean(
+      !r.expiredAt &&
+      !hasExpiredAuditLog &&
+      ["in_house", "hospedado", "checkin", "checked_in", "confirmada", "confirmed"].includes(rPrevStLower)
+    );
+    if (
+      !isKnownExpiredBruno509 &&
+      (isPaid ||
+        isCollectAtCheckinOrProperty ||
+        hasPhysicalOrDigitalCheckin ||
+        hasRealHumanOrGuestCheckout ||
+        hasSentCheckoutWaInHistory ||
+        hasMinibarActivity ||
+        wasConfirmedBeforeCheckout)
+    ) {
+      continue;
+    }
+
     const isCheckoutContaminated = Boolean(
       isKnownExpiredBruno509 ||
       r.checkoutDone ||
@@ -51265,10 +51534,46 @@ export function sweepExpiredPreReservations(targetDb = db, saveFn = saveDatabase
     if (!r) continue;
     if (r.status !== "pre_reserva" && r.status !== "pendente") continue;
 
-    const isPaid = r.paymentStatus === "pago_total" ||
-      r.paymentStatus === "pago" ||
+    const payStBlock2 = String(r.paymentStatus || "").toLowerCase().trim();
+    const isPaid =
+      payStBlock2 === "pago_total" ||
+      payStBlock2 === "pago" ||
+      payStBlock2 === "paid" ||
+      payStBlock2 === "sinal_pago" ||
+      payStBlock2 === "parcial" ||
+      Number(r.paidAmount) > 0.01 ||
+      Number(r.amountPaid) > 0.01 ||
+      (Array.isArray(r.payments) && r.payments.some(p => p && Number(p.amount) > 0.01)) ||
       (typeof hasRealPaymentEvidence === "function" && hasRealPaymentEvidence(r));
     if (isPaid) continue;
+
+    const hasOccupiedOrDepartedEvidence = Boolean(
+      r.actualCheckinAt ||
+      r.actualCheckinTime ||
+      r.checkedInAt ||
+      r.checkinDone ||
+      r.checkedIn ||
+      r.guestSelfCheckin ||
+      r.guestArrived ||
+      r.arrivedAt ||
+      r.keyDelivered ||
+      r.accessLiberated ||
+      r.doorPasswordSent ||
+      r.fnhrCompleted ||
+      r.preCheckinCompleted ||
+      r.hasPreCheckin ||
+      r.fnrhSignedAt ||
+      r.fnrhDocumentUuid ||
+      r.fnrhPdfUrl ||
+      r.checkoutDone ||
+      r.actualCheckoutAt ||
+      r.checkedOutAt ||
+      r.digitalCheckoutAt ||
+      r.earlyCheckout ||
+      (Array.isArray(r.guests) &&
+        r.guests.some(g => g && (g.hasCompletedCheckin || g.entryAuthorized || g.checkinCompletedAt || g.fnrhSignedAt)))
+    );
+    if (hasOccupiedOrDepartedEvidence) continue;
 
     const chanLowerSweep = String(r.channel || "").toLowerCase();
     const isExemptChannel =
@@ -51276,7 +51581,11 @@ export function sweepExpiredPreReservations(targetDb = db, saveFn = saveDatabase
       chanLowerSweep.includes("airbnb") ||
       chanLowerSweep.includes("b2b") ||
       Boolean(r.b2bReservationNumber) ||
+      r.collectAtCheckin === true ||
+      String(r.paymentCollect || "").toLowerCase().trim() === "property" ||
+      r.isMonthlyGuest === true ||
       (typeof isFaturadoBoletoReservation === "function" && isFaturadoBoletoReservation(r));
+    if (isExemptChannel) continue;
 
     if (!r.expiresAt || isNaN(new Date(r.expiresAt).getTime())) {
       if (isExemptChannel) continue;
@@ -52378,19 +52687,22 @@ app.get("/api/pms/reservations/central", (req, res) => {
 
         // Status operacional canônico
         const rawSt = String(r.status || "confirmada").toLowerCase().trim();
+        const isNoShowStatus = rawSt === "no_show" || rawSt === "noshow" || r.noShow === true;
         const flatClean = cleaningByFlat.get(String(r.flatNumber || "")) || cleaningByFlat.get(`id:${r.flatId}`);
-        const isCheckoutDone = Boolean(
+        const isCheckoutDone = !isNoShowStatus && Boolean(
           r.checkoutDone ||
           r.earlyCheckout ||
           ["checkout", "completed", "checked_out", "finalizada", "concluida"].includes(rawSt)
         );
-        const isCheckedInExplicit = Boolean(
+        const isCheckedInExplicit = !isNoShowStatus && Boolean(
           r.actualCheckinAt ||
           ["checkin", "in_house", "hospedado"].includes(rawSt)
         );
 
         let canonicalStatus = "confirmada";
-        if (["cancelada", "cancelled", "no_show"].includes(rawSt)) {
+        if (isNoShowStatus) {
+          canonicalStatus = "no_show";
+        } else if (["cancelada", "cancelled", "cancelado"].includes(rawSt)) {
           canonicalStatus = "cancelada";
         } else if (rawSt === "expirada") {
           canonicalStatus = "expirada";
@@ -52512,7 +52824,8 @@ app.get("/api/pms/reservations/central", (req, res) => {
           guestDocument,
           adults: Number(r.adults) || 1,
           children: Number(r.children) || 0,
-          guestCount: Math.max(1, Number(r.guestCount) || ((Number(r.adults) || 1) + (Number(r.children) || 0))),
+          infants: Number(r.infants) || 0,
+          guestCount: Math.max(1, Number(r.guestCount) || ((Number(r.adults) || 1) + (Number(r.children) || 0) + (Number(r.infants) || 0))),
           companionsCount: Array.isArray(r.guests) ? Math.max(0, r.guests.length - 1) : 0,
           companyId: r.companyId || null,
           companyName,
@@ -52541,6 +52854,10 @@ app.get("/api/pms/reservations/central", (req, res) => {
           financialBadge,
           status: r.status || "confirmada",
           canonicalStatus,
+          noShow: isNoShowStatus,
+          noShowAt: r.noShowAt || null,
+          noShowBy: r.noShowBy || null,
+          noShowReason: r.noShowReason || null,
           isCheckedIn: isCheckedInExplicit,
           checkoutDone: isCheckoutDone,
           earlyCheckout: Boolean(r.earlyCheckout),
@@ -52619,8 +52936,9 @@ app.get("/api/pms/reservations/central", (req, res) => {
           guestDocument: "",
           adults: Number(q.adults) || 2,
           children: Number(q.children) || 0,
-          guestCount: (Number(q.adults) || 2) + (Number(q.children) || 0),
-          companionsCount: Math.max(0, ((Number(q.adults) || 2) + (Number(q.children) || 0)) - 1),
+          infants: Number(q.infants) || 0,
+          guestCount: Math.max(1, Number(q.guestCount) || ((Number(q.adults) || 2) + (Number(q.children) || 0) + (Number(q.infants) || 0))),
+          companionsCount: Math.max(0, Math.max(1, Number(q.guestCount) || ((Number(q.adults) || 2) + (Number(q.children) || 0) + (Number(q.infants) || 0))) - 1),
           companyId: null,
           companyName: "",
           agencyName: "",
@@ -52689,7 +53007,7 @@ app.get("/api/pms/reservations/central", (req, res) => {
             nightsCount: nights,
             planId: isComCafe ? "com_cafe" : "sem_cafe",
             planName: isComCafe ? "Com café" : "Sem café",
-            guestCount: (Number(q.adults) || 2) + (Number(q.children) || 0),
+            guestCount: Math.max(1, Number(q.guestCount) || ((Number(q.adults) || 2) + (Number(q.children) || 0) + (Number(q.infants) || 0))),
             paymentCollect: q.paymentCollect === "Property" ? "Property" : "Channel",
             totalGrossAmount: total,
             totalNetAmount: net,
@@ -52779,8 +53097,27 @@ app.post("/api/pms/reservations/:id/quick-checkin", (req, res) => {
   }
 
   const nowIso = new Date().toISOString();
+  const hadExpiredBeforeQuickCheckin = Boolean(
+    r.status === "expirada" ||
+    r.expiredAt ||
+    r.expiredWhatsappSentAt ||
+    r.previousStatus === "expirada" ||
+    r.previousStatus === "pre_reserva"
+  );
   r.status = "in_house";
   r.actualCheckinAt = r.actualCheckinAt || nowIso;
+  r.expiresAt = null;
+  r.reminderAt = null;
+  delete r.expiredAt;
+  delete r.expiredWhatsappSentAt;
+  delete r.preReservationReminderSentAt;
+  if (r.previousStatus === "expirada" || r.previousStatus === "pre_reserva") {
+    delete r.previousStatus;
+  }
+  if (hadExpiredBeforeQuickCheckin) {
+    r._wasReactivatedBefore = true;
+    r.reactivatedAt = nowIso;
+  }
   r.updatedAt = nowIso;
   r.lastModifiedBy = { id: userAuth.id, name: userAuth.name || userAuth.username || "Recepção", role: userAuth.role };
 
@@ -63198,6 +63535,7 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
 
   if (r.status === "cancelada" || r.status === "cancelado") {
     db.breakfastOrders.forEach(o => {
+      if (o.manuallyReactivated || o.status === "ready" || o.status === "delivered") return;
       if ((o.reservationCode && (o.reservationCode === r.code || o.reservationCode === r.reservationCode)) || o.reservationId === r.id) {
         o.status = "cancelled";
         o.cancelReason = computeBreakfastCancellationReason(o, r, todayStr, nowBrl, db);
@@ -63211,11 +63549,12 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
     );
   } else if (oldCheckout !== r.checkoutDate || oldCheckin !== r.checkinDate) {
     db.breakfastOrders.forEach(o => {
+      if (o.manuallyReactivated) return;
       if ((o.reservationCode && (o.reservationCode === r.code || o.reservationCode === r.reservationCode)) || o.reservationId === r.id) {
         if (o.date > r.checkoutDate || o.date < r.checkinDate) {
           o.status = "cancelled";
           o.cancelReason = computeBreakfastCancellationReason(o, r, todayStr, nowBrl, db);
-        } else if (o.date >= r.checkinDate && o.date <= r.checkoutDate && o.status === "cancelled") {
+        } else if (o.date >= r.checkinDate && o.date <= r.checkoutDate && o.status === "cancelled" && !o.cancelledManually) {
           // Reativa caso o pedido volte a estar em um dia válido da estadia
           o.status = "pending";
           o.cancelReason = null;
@@ -63264,6 +63603,7 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
     const nowBrl = getBrasiliaNow();
     const todayStr = nowBrl.date;
     db.breakfastOrders.forEach(o => {
+      if (o.manuallyReactivated) return;
       if ((o.reservationCode && (o.reservationCode === r.code || o.reservationCode === r.reservationCode)) || o.reservationId === r.id) {
         if (o.date < r.checkinDate || o.date > r.checkoutDate) {
           o.status = "cancelled";
@@ -63359,8 +63699,27 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
   }
 
   r.updatedAt = new Date().toISOString();
-  if (r.checkoutDone === true || r.status === "completed" || r.status === "checkout" || r.status === "checked_out") {
+  const putFinalStLower = String(r.status || "").toLowerCase().trim();
+  if (r.checkoutDone === true || putFinalStLower === "completed" || putFinalStLower === "checkout" || putFinalStLower === "checked_out") {
     r.checkoutDone = true;
+    if (!r.actualCheckoutAt) {
+      r.actualCheckoutAt = r.updatedAt;
+    }
+    if (!r.actualCheckoutTime) {
+      r.actualCheckoutTime = getBrasiliaNow().timeStr;
+    }
+    if (!r.checkoutMethod) {
+      r.checkoutMethod = "pms_edit";
+    }
+    if (oldStatus !== "expirada") {
+      r.expiresAt = null;
+      r.reminderAt = null;
+      delete r.expiredAt;
+      delete r.expiredWhatsappSentAt;
+      if (r.previousStatus === "expirada" || r.previousStatus === "pre_reserva") {
+        delete r.previousStatus;
+      }
+    }
     if (!r.isRoomMoveHistoricalSegment) {
       cancelPendingStayRemindersForCheckout(db, null, {
         reservation: r,
@@ -84341,6 +84700,298 @@ const handleUndoCheckout = (req, res) => {
 app.post("/api/reception/undo-checkout/:reservationId", handleUndoCheckout);
 app.post("/api/pms/reservations/:id/undo-checkout", handleUndoCheckout);
 
+// ── Marcar / Desfazer No-Show diretamente pelo PMS (Admin / Dev) ────────────
+app.post("/api/pms/reservations/:id/no-show", (req, res) => {
+  const authUser = getAuthUser(req);
+  if (!authUser || (authUser.role !== "admin" && authUser.role !== "dev")) {
+    return res.status(403).json({ error: "Apenas administradores podem marcar No-Show." });
+  }
+
+  const rawId = String(req.params.id || "").trim();
+  const numId = Number(rawId);
+  const upperRawId = rawId.toUpperCase();
+  const r = (db.reservations || []).find(x =>
+    x && (
+      (!isNaN(numId) && x.id === numId) ||
+      String(x.id) === rawId ||
+      (x.code && String(x.code).toUpperCase() === upperRawId) ||
+      (x.reservationCode && String(x.reservationCode).toUpperCase() === upperRawId)
+    )
+  );
+  if (!r) return res.status(404).json({ error: "Reserva não encontrada" });
+
+  const prevStatus = String(r.status || "confirmada").toLowerCase().trim();
+  if (["cancelada", "cancelado", "cancelled", "expirada"].includes(prevStatus)) {
+    return res.status(400).json({ error: "Não é possível marcar No-Show em uma reserva já cancelada ou expirada." });
+  }
+
+  const nowIso = new Date().toISOString();
+  const actorName = authUser.name || authUser.username || "Administrador";
+  const reason = typeof req.body?.reason === "string" && req.body.reason.trim() ? req.body.reason.trim() : null;
+  const sourceLabel = typeof req.body?.source === "string" && req.body.source.trim() ? req.body.source.trim() : "PMS Calendário";
+  const flatObj = (db.flats || []).find(f => Number(f.id) === Number(r.flatId) || String(f.number) === String(r.flatNumber));
+  const fNum = String(r.flatNumber || flatObj?.number || r.flatId || "");
+  const resCode = r.code || r.reservationCode || `RES-${fNum || "000"}-${String(r.id).padStart(4, "0")}`;
+
+  if (prevStatus !== "no_show") {
+    r.previousStatus = r.status || "confirmada";
+  }
+  r.status = "no_show";
+  r.noShow = true;
+  r.noShowAt = nowIso;
+  r.noShowBy = actorName;
+  r.noShowSource = sourceLabel;
+  if (reason) r.noShowReason = reason;
+  r.checkoutDone = false;
+  r.updatedAt = nowIso;
+
+  // Marca como no_show apenas o card de limpeza pendente EXCLUSIVAMENTE vinculado a esta reserva
+  if (Array.isArray(db.cleaningRequests) && fNum) {
+    const hasOtherCheckoutOnSameDate = (db.reservations || []).some(other =>
+      other &&
+      other.id !== r.id &&
+      !other.isRoomMoveHistoricalSegment &&
+      !["cancelada", "cancelado", "cancelled", "expirada", "pre_reserva", "pendente", "no_show"].includes(String(other.status || "").toLowerCase()) &&
+      (String(other.flatNumber) === fNum || (r.flatId && Number(other.flatId) === Number(r.flatId))) &&
+      (other.checkoutDate === r.checkoutDate || other.earlyCheckoutDate === r.checkoutDate)
+    );
+    for (const c of db.cleaningRequests) {
+      if (!c || c.isDeleted || c.status === "deleted" || c.status === "clean") continue;
+      const isInst = Boolean(c.isInstructionOnly || c.isBedAdjustmentOnly || c.source === "manual_instruction" || c.type === "instruction" || c.type === "bed_adjustment_only");
+      if (isInst) continue;
+      const sameFlat = (r.flatId && Number(c.flatId) === Number(r.flatId)) || String(c.flatNumber) === fNum;
+      if (!sameFlat) continue;
+      const explicitLink =
+        (c.checkoutReservationId && Number(c.checkoutReservationId) === Number(r.id)) ||
+        (c.checkoutReservationCode && String(c.checkoutReservationCode).trim().toUpperCase() === String(resCode).trim().toUpperCase());
+      const dateMatchUnambiguous = !hasOtherCheckoutOnSameDate && c.source === "checkout" && c.requestDate === r.checkoutDate;
+      if (explicitLink || dateMatchUnambiguous) {
+        c.status = "no_show";
+        c.isVacant = true;
+        c.completedAt = nowIso;
+        c.pendingObservation = "No Show - Quarto não utilizado / Limpo";
+        c.updatedAt = nowIso;
+      }
+    }
+  }
+
+  // Cancela pedidos de café pendentes/futuros vinculados exclusivamente a esta reserva
+  let cancelledBreakfastCount = 0;
+  if (Array.isArray(db.breakfastOrders)) {
+    for (const o of db.breakfastOrders) {
+      if (!o || o.manuallyReactivated || o.status === "ready" || o.status === "delivered" || o.status === "cancelled") continue;
+      const matchOrder =
+        (o.reservationId && Number(o.reservationId) === Number(r.id)) ||
+        (o.reservationCode && String(o.reservationCode).trim().toUpperCase() === String(resCode).trim().toUpperCase());
+      if (matchOrder) {
+        o.status = "cancelled";
+        o.cancelReason = "Reserva marcada como No-Show no calendário do hotel";
+        o.updatedAt = nowIso;
+        cancelledBreakfastCount++;
+      }
+    }
+  }
+
+  // Cancela lembretes pendentes de estadia desta reserva
+  try {
+    if (typeof cancelPendingStayRemindersForCheckout === "function") {
+      cancelPendingStayRemindersForCheckout(db, null, {
+        reservation: r,
+        flatId: r.flatId,
+        flatNumber: fNum,
+        reason: "Cancelado: reserva marcada como No-Show"
+      });
+    }
+  } catch (_) {}
+
+  ensureReservationAuditLogs(r);
+  addReservationAuditLog(r, {
+    action: "no_show",
+    actor: {
+      id: authUser.id || null,
+      name: actorName,
+      role: authUser.role || "admin",
+      type: "user"
+    },
+    source: sourceLabel,
+    description: `Reserva marcada como No-Show por ${actorName}${reason ? ` — Motivo: ${reason}` : ""}. Valor financeiro mantido para política de retenção/cobrança.`,
+    changes: [
+      { field: "status", label: "Status da Reserva", oldValue: prevStatus, newValue: "no_show" }
+    ]
+  });
+
+  logAuditEvent({
+    level: "info",
+    category: "reservation",
+    action: "RESERVATION_MARKED_NO_SHOW",
+    actor: { id: authUser.id || null, name: actorName, role: authUser.role || "admin" },
+    source: sourceLabel,
+    details: {
+      reservationId: r.id,
+      reservationCode: resCode,
+      flatId: r.flatId,
+      flatNumber: fNum,
+      guestName: r.guestName,
+      previousStatus: prevStatus,
+      reason,
+      cancelledBreakfastCount
+    }
+  });
+
+  createNotification({
+    category: "checkout",
+    title: `🚫 No-Show registrado • Flat ${fNum} (${resCode})`,
+    message: `Reserva de ${r.guestName || "Hóspede"} marcada como No-Show por ${actorName} (${sourceLabel}).`,
+    severity: "info",
+    metadata: {
+      reservationId: r.id,
+      reservationCode: resCode,
+      flatId: r.flatId,
+      flatNumber: fNum,
+      status: "no_show",
+      actorName
+    },
+    targetUrl: `/reservas?code=${encodeURIComponent(resCode)}`
+  });
+
+  if (typeof invalidateRequestsForDateCache === "function") invalidateRequestsForDateCache();
+  saveDatabase("reservation_marked_no_show");
+
+  res.json({
+    success: true,
+    message: `Reserva ${resCode} marcada como No-Show com sucesso.`,
+    cancelledBreakfastCount,
+    reservation: r
+  });
+});
+
+app.post("/api/pms/reservations/:id/undo-no-show", (req, res) => {
+  const authUser = getAuthUser(req);
+  if (!authUser || (authUser.role !== "admin" && authUser.role !== "dev")) {
+    return res.status(403).json({ error: "Apenas administradores podem desfazer No-Show." });
+  }
+
+  const rawId = String(req.params.id || "").trim();
+  const numId = Number(rawId);
+  const upperRawId = rawId.toUpperCase();
+  const r = (db.reservations || []).find(x =>
+    x && (
+      (!isNaN(numId) && x.id === numId) ||
+      String(x.id) === rawId ||
+      (x.code && String(x.code).toUpperCase() === upperRawId) ||
+      (x.reservationCode && String(x.reservationCode).toUpperCase() === upperRawId)
+    )
+  );
+  if (!r) return res.status(404).json({ error: "Reserva não encontrada" });
+
+  const curStatus = String(r.status || "").toLowerCase().trim();
+  if (curStatus !== "no_show" && curStatus !== "noshow" && !r.noShow) {
+    return res.status(400).json({ error: "Esta reserva não está marcada como No-Show." });
+  }
+
+  const nowIso = new Date().toISOString();
+  const todayStr = getBrasiliaNow().date;
+  const actorName = authUser.name || authUser.username || "Administrador";
+  const sourceLabel = typeof req.body?.source === "string" && req.body.source.trim() ? req.body.source.trim() : "PMS Calendário";
+  const fNum = String(r.flatNumber || (db.flats || []).find(f => Number(f.id) === Number(r.flatId))?.number || r.flatId || "");
+  const resCode = r.code || r.reservationCode || `RES-${fNum || "000"}-${String(r.id).padStart(4, "0")}`;
+
+  // Determina o status restaurado de forma segura sem disparar notificações ao hóspede
+  const allowedTargets = new Set(["confirmada", "in_house", "hospedado", "completed"]);
+  const requestedTarget = typeof req.body?.targetStatus === "string" ? req.body.targetStatus.toLowerCase().trim() : "";
+  const hadCleanedCheckoutToday = Boolean(
+    r.checkoutDate === todayStr &&
+    (db.cleaningRequests || []).some(c =>
+      c && !c.isDeleted && c.status !== "deleted" &&
+      (String(c.flatNumber) === fNum || (r.flatId && Number(c.flatId) === Number(r.flatId))) &&
+      c.requestDate === todayStr &&
+      (c.status === "clean" || (c.isVacant && c.isVacantExplicitlySet))
+    )
+  );
+
+  let nextStatus = "confirmada";
+  if (requestedTarget && allowedTargets.has(requestedTarget)) {
+    nextStatus = requestedTarget;
+  } else if ((r.checkoutDate && r.checkoutDate < todayStr) || hadCleanedCheckoutToday) {
+    nextStatus = "completed";
+  } else if (r.previousStatus && allowedTargets.has(String(r.previousStatus).toLowerCase().trim())) {
+    nextStatus = String(r.previousStatus).toLowerCase().trim();
+  } else if (r.checkinDate && r.checkinDate <= todayStr && r.checkoutDate && r.checkoutDate >= todayStr && r.actualCheckinAt) {
+    nextStatus = "in_house";
+  }
+
+  r.status = nextStatus;
+  r.checkoutDone = nextStatus === "completed";
+  r.noShow = false;
+  r.noShowAt = null;
+  r.noShowBy = null;
+  r.noShowReason = null;
+  r.noShowSource = null;
+  r.updatedAt = nowIso;
+
+  // Restaura pedidos de café futuros/de hoje cancelados por causa do No-Show
+  let reactivatedBreakfastCount = 0;
+  if (Array.isArray(db.breakfastOrders) && nextStatus !== "completed") {
+    for (const o of db.breakfastOrders) {
+      if (!o || o.status !== "cancelled" || o.cancelledManually) continue;
+      const matchOrder =
+        (o.reservationId && Number(o.reservationId) === Number(r.id)) ||
+        (o.reservationCode && String(o.reservationCode).trim().toUpperCase() === String(resCode).trim().toUpperCase());
+      if (matchOrder && o.date >= todayStr && o.date <= r.checkoutDate && /no-show|no show/i.test(String(o.cancelReason || ""))) {
+        o.status = "pending";
+        o.cancelReason = null;
+        o.cancelledByCheckout = false;
+        o.checkoutWarningInfo = null;
+        o.updatedAt = nowIso;
+        reactivatedBreakfastCount++;
+      }
+    }
+  }
+
+  ensureReservationAuditLogs(r);
+  addReservationAuditLog(r, {
+    action: "undo_no_show",
+    actor: {
+      id: authUser.id || null,
+      name: actorName,
+      role: authUser.role || "admin",
+      type: "user"
+    },
+    source: sourceLabel,
+    description: `Marcação de No-Show desfeita por ${actorName}. Status restaurado para "${nextStatus}".`,
+    changes: [
+      { field: "status", label: "Status da Reserva", oldValue: "no_show", newValue: nextStatus }
+    ]
+  });
+
+  logAuditEvent({
+    level: "info",
+    category: "reservation",
+    action: "RESERVATION_NO_SHOW_UNDONE",
+    actor: { id: authUser.id || null, name: actorName, role: authUser.role || "admin" },
+    source: sourceLabel,
+    details: {
+      reservationId: r.id,
+      reservationCode: resCode,
+      flatId: r.flatId,
+      flatNumber: fNum,
+      guestName: r.guestName,
+      restoredStatus: nextStatus,
+      reactivatedBreakfastCount
+    }
+  });
+
+  if (typeof invalidateRequestsForDateCache === "function") invalidateRequestsForDateCache();
+  saveDatabase("reservation_undo_no_show");
+
+  res.json({
+    success: true,
+    message: `No-Show da reserva ${resCode} desfeito! Status restaurado para ${nextStatus === "completed" ? "Check-out Concluído" : "Ativa"}.`,
+    reactivatedBreakfastCount,
+    reservation: r
+  });
+});
+
 // ── Communications & Messaging History Engine (Zoho Mail SMTP & Portaria) ────
 
 // Gerador de E-mails Agendados para Reserva (Fila de Pré/Pós Estadia)
@@ -104723,6 +105374,7 @@ export function reconcileAndDeduplicateBreakfastOrders(targetDb = db) {
       if (candidateMovedRes) {
         const destFlat = String(candidateMovedRes.flatNumber || "").trim();
         if (!hasReservationBreakfast(candidateMovedRes)) {
+          if (order.manuallyReactivated) continue;
           order.status = "cancelled";
           order.cancelReason = `Reserva transferida para Flat ${destFlat} sem café da manhã incluso`;
           order.updatedAt = nowIso;
@@ -107740,23 +108392,64 @@ app.patch("/api/breakfast/orders/:id/status", (req, res) => {
   const order = db.breakfastOrders.find(o => o.id === id);
   if (!order) return res.status(404).json({ error: "Pedido não encontrado" });
 
-  if (req.body.status) order.status = req.body.status;
-  if (req.body.cancelReason !== undefined) {
-    order.cancelReason = req.body.cancelReason;
-  } else if (req.body.status === "pending" || req.body.status === "in_production" || req.body.status === "ready" || req.body.status === "delivered") {
+  const nowIso = new Date().toISOString();
+  const prevStatus = String(order.status || "pending").toLowerCase().trim();
+  const nextStatus = req.body.status ? String(req.body.status).toLowerCase().trim() : prevStatus;
+  if (req.body.status) order.status = nextStatus;
+
+  const isActiveTargetStatus = ["pending", "in_production", "ready", "delivered"].includes(nextStatus);
+  const isReactivating = isActiveTargetStatus && (
+    prevStatus === "cancelled" ||
+    prevStatus === "cancelado" ||
+    Boolean(order.cancelledByCheckout) ||
+    Boolean(order.checkoutWarningInfo) ||
+    Boolean(order.cancelReason) ||
+    req.body.manuallyReactivated === true
+  );
+
+  if (nextStatus === "cancelled" || nextStatus === "cancelado") {
+    order.status = "cancelled";
+    if (req.body.cancelReason !== undefined) {
+      order.cancelReason = req.body.cancelReason;
+    }
+    order.manuallyReactivated = false;
+    order.cancelledManually = true;
+  } else if (isActiveTargetStatus) {
     order.cancelReason = null;
-    order.manuallyReactivated = true;
     order.cancelledManually = false;
     order.cancelledByCheckout = false;
     order.checkoutWarningInfo = null;
+    if (isReactivating) {
+      const authUser = getAuthUser(req);
+      const actorName = authUser ? (authUser.name || authUser.username || "Administrador") : "Equipe / Cozinha";
+      order.manuallyReactivated = true;
+      order.manuallyReactivatedAt = nowIso;
+      order.manuallyReactivatedBy = actorName;
+      logAuditEvent({
+        level: "info",
+        category: "breakfast",
+        action: "BREAKFAST_ORDER_REACTIVATED",
+        actor: { id: authUser?.id || null, name: actorName, role: authUser?.role || "admin" },
+        source: "breakfast_production",
+        details: {
+          orderId: order.id,
+          roomNumber: order.roomNumber,
+          date: order.date,
+          clientName: order.clientName,
+          reservationId: order.reservationId || null,
+          reservationCode: order.reservationCode || null,
+          previousStatus: prevStatus,
+          nextStatus
+        }
+      });
+    }
+  } else if (req.body.cancelReason !== undefined) {
+    order.cancelReason = req.body.cancelReason;
   }
-  if (req.body.status === "cancelled") {
-    order.manuallyReactivated = false;
-    order.cancelledManually = true;
-  }
-  order.updatedAt = new Date().toISOString();
+
+  order.updatedAt = nowIso;
   if (typeof invalidateRequestsForDateCache === "function") invalidateRequestsForDateCache();
-  saveDatabase();
+  saveDatabase(isReactivating ? "breakfast_order_reactivated" : undefined);
 
   res.json({ success: true, order });
 });
@@ -107886,7 +108579,7 @@ export function validateBreakfastOrderWhatsappEligibility(
       };
     }
 
-    if (!isResActiveForDateOnRoom(activeGroupRes)) {
+    if (!isResActiveForDateOnRoom(activeGroupRes) && !order.manuallyReactivated) {
       return {
         allowed: false,
         statusCode: 409,
@@ -133504,26 +134197,122 @@ function isMinibarStaff(user) {
   );
 }
 
+function normalizeMinibarDateYmd(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  const isoMatch = s.match(/^(\d{4}-\d{2}-\d{2})/);
+  if (isoMatch) return isoMatch[1];
+  const brMatch = s.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
+  if (brMatch) return `${brMatch[3]}-${brMatch[2]}-${brMatch[1]}`;
+  return "";
+}
+
 function getReservationActualCheckoutDateBr(r) {
-  if (!r?.actualCheckoutAt) return "";
-  const d = new Date(new Date(r.actualCheckoutAt).getTime() - 3 * 3600000);
-  return !isNaN(d.getTime()) ? d.toISOString().substring(0, 10) : "";
+  const rawIso = getReservationCanonicalActualCheckoutIso(r);
+  if (!rawIso) return "";
+  if (/^\d{4}-\d{2}-\d{2}$/.test(rawIso)) return rawIso;
+  const parsed = new Date(rawIso);
+  if (isNaN(parsed.getTime())) return normalizeMinibarDateYmd(rawIso);
+  return getExecutionDateStr(rawIso);
+}
+
+function isReservationClosedCheckoutStatus(r) {
+  if (!r) return false;
+  const stLower = String(r.status || "").toLowerCase().trim();
+  return Boolean(
+    r.checkoutDone ||
+    r.earlyCheckout ||
+    ["completed", "checked_out", "checkout", "finalizada", "concluida"].includes(stLower) ||
+    getReservationCanonicalActualCheckoutIso(r)
+  );
 }
 
 function isReservationCheckoutToday(r, todayStr) {
   if (!r || !todayStr) return false;
-  const coutDate = String(r.checkoutDate || "").trim().slice(0, 10);
+  const coutDate = normalizeMinibarDateYmd(r.checkoutDate);
   if (coutDate === todayStr) return true;
-  const isClosedCheckout = Boolean(
-    r.checkoutDone ||
-    r.earlyCheckout ||
-    r.status === "completed" ||
-    r.status === "checked_out"
-  );
-  const earlyCoutDate = String(r.earlyCheckoutDate || "").trim().slice(0, 10);
+  const isClosedCheckout = isReservationClosedCheckoutStatus(r);
+  const earlyCoutDate = normalizeMinibarDateYmd(r.earlyCheckoutDate);
   if (earlyCoutDate === todayStr && isClosedCheckout) return true;
   const actualDateBr = getReservationActualCheckoutDateBr(r);
   return Boolean(actualDateBr === todayStr && (isClosedCheckout || (coutDate && actualDateBr >= coutDate)));
+}
+
+function isUninspectedCarryoverCheckoutForToday(r, flatNum, todayStr) {
+  if (!r || !todayStr) return false;
+  if (hasReservationCompletedPostCheckoutMinibarInspection(r, flatNum, todayStr)) {
+    return false;
+  }
+
+  // 1) Check-out antecipado feito antes de hoje (ex.: hóspede saiu tarde da noite de ontem após o turno da Anserve)
+  // cuja saída original prevista era HOJE e ainda não teve conferência pós-checkout de frigobar.
+  const origCoutDate = normalizeMinibarDateYmd(r.originalCheckoutDate);
+  if (r.earlyCheckout === true && origCoutDate === todayStr) {
+    return true;
+  }
+
+  // 2) Check-out realizado ontem que ainda possui card de limpeza carryover/saída para HOJE sem conferência de frigobar.
+  const yesterdayStr = subtractDaysFromYmd(todayStr, 1);
+  const effOutDate = getEffectiveCheckoutDateForMinibar(r);
+  if (effOutDate === yesterdayStr && isReservationClosedCheckoutStatus(r)) {
+    const cleanCardsToday = (db.cleaningRequests || []).filter(c => {
+      if (!c || c.isDeleted || c.status === "deleted") return false;
+      if (c.isInstructionOnly || c.source === "manual_instruction" || c.type === "instruction" || c.type === "bed_adjustment_only") return false;
+      if (c.isStayover || c.type === "stayover" || c.cleaningType === "stayover" || c.source === "service_order" || c.cleaningType === "service_order" || c.type === "service_cleaning") return false;
+      const cFlat = String(c.flatNumber || "").trim();
+      const sameFlat = (flatNum && cFlat === String(flatNum).trim()) || (r.flatId != null && Number(c.flatId) === Number(r.flatId));
+      if (!sameFlat) return false;
+      const reqD = normalizeMinibarDateYmd(c.requestDate);
+      const effD = normalizeMinibarDateYmd(c.effectiveDate);
+      return reqD === todayStr || effD === todayStr;
+    });
+    if (cleanCardsToday.length > 0) {
+      const rCodeUpper = String(r.code || r.reservationCode || "").trim().toUpperCase();
+      const rIdStr = r.id !== undefined && r.id !== null ? String(r.id) : "";
+      const normResGuest = normalizeMinibarGuestNameText(r.guestName || "");
+      const resFirstToken = normResGuest.split(/\s+/).find(w => w.length >= 3) || "";
+      const matchesCard = cleanCardsToday.some(c => {
+        const linkedIds = [c.checkoutReservationId, c.leavingReservationId, c.source === "checkout" ? c.reservationId : null]
+          .filter(v => v !== null && v !== undefined && v !== "")
+          .map(v => String(v).trim().toUpperCase());
+        if ((rCodeUpper && linkedIds.includes(rCodeUpper)) || (rIdStr && linkedIds.includes(rIdStr))) {
+          return true;
+        }
+        if (c.leavingGuest && resFirstToken) {
+          const normLeave = normalizeMinibarGuestNameText(c.leavingGuest);
+          if (normLeave.includes(resFirstToken)) return true;
+        }
+        return c.source === "checkout" && !c.arrivingGuest;
+      });
+      if (matchesCard) return true;
+    }
+  }
+
+  return false;
+}
+
+function pickBestCheckoutReservationForFlat(validReservations, flatNum, todayStr, { allowCarryover = true } = {}) {
+  if (!Array.isArray(validReservations) || validReservations.length === 0) return null;
+  let candidates = validReservations.filter(r => isReservationCheckoutToday(r, todayStr));
+  if (candidates.length === 0 && allowCarryover) {
+    candidates = validReservations.filter(r => isUninspectedCarryoverCheckoutForToday(r, flatNum, todayStr));
+  }
+  if (candidates.length <= 1) return candidates[0] || null;
+
+  return [...candidates].sort((a, b) => {
+    const aInsp = hasReservationCompletedPostCheckoutMinibarInspection(a, flatNum, todayStr) ? 1 : 0;
+    const bInsp = hasReservationCompletedPostCheckoutMinibarInspection(b, flatNum, todayStr) ? 1 : 0;
+    if (aInsp !== bInsp) return aInsp - bInsp; // Pendentes de conferência primeiro
+
+    const aHist = a.isRoomMoveHistoricalSegment ? 1 : 0;
+    const bHist = b.isRoomMoveHistoricalSegment ? 1 : 0;
+    if (aHist !== bHist) return aHist - bHist; // Reserva real antes de segmento histórico
+
+    const aOut = getReservationCanonicalActualCheckoutIso(a);
+    const bOut = getReservationCanonicalActualCheckoutIso(b);
+    if (aOut !== bOut) return bOut.localeCompare(aOut);
+    return (Number(b.id) || 0) - (Number(a.id) || 0);
+  })[0];
 }
 
 function resolveCanonicalReservationFlatNumber(r, canonicalFlatsOverride = null) {
@@ -133538,6 +134327,13 @@ function resolveCanonicalReservationFlatNumber(r, canonicalFlatsOverride = null)
       fl => String(fl.number || fl.flatNumber || "").trim() === cleanedFlatNum
     );
     if (exactCanonical) return String(exactCanonical.number || exactCanonical.flatNumber).trim();
+    const numTokenMatch = cleanedFlatNum.match(/\b(\d{3,4})\b/);
+    if (numTokenMatch) {
+      const tokenCanonical = canonicalFlats.find(
+        fl => String(fl.number || fl.flatNumber || "").trim() === numTokenMatch[1]
+      );
+      if (tokenCanonical) return String(tokenCanonical.number || tokenCanonical.flatNumber).trim();
+    }
   }
   const matchedFlat = (canonicalFlats || []).find(fl => Number(fl.id) === Number(r.flatId));
   if (matchedFlat) return String(matchedFlat.number || matchedFlat.flatNumber).trim();
@@ -133558,6 +134354,7 @@ function isValidMinibarReservationStatus(r) {
   }
   if (st === "pre_reserva" || st === "pendente" || st === "pending_payment") {
     const chan = String(r.channel || "").toLowerCase();
+    const paySt = String(r.paymentStatus || "").toLowerCase().trim();
     const isOtaOrB2b =
       chan.includes("booking") ||
       chan.includes("airbnb") ||
@@ -133567,25 +134364,62 @@ function isValidMinibarReservationStatus(r) {
     const isFaturadoOrCollect =
       (typeof isFaturadoBoletoReservation === "function" && isFaturadoBoletoReservation(r)) ||
       r.collectAtCheckin === true ||
-      String(r.paymentCollect || "").toLowerCase().trim() === "property";
+      String(r.paymentCollect || "").toLowerCase().trim() === "property" ||
+      r.isMonthlyGuest === true;
     const hasPaidEvidence =
       (typeof hasRealPaymentEvidence === "function" && hasRealPaymentEvidence(r)) ||
       Number(r.paidAmount || 0) > 0.01 ||
-      String(r.paymentStatus || "").toLowerCase().trim() === "pago_total" ||
-      String(r.paymentStatus || "").toLowerCase().trim() === "pago";
-    const hasPhysicalOrDigitalCheckin = Boolean(
+      Number(r.amountPaid || 0) > 0.01 ||
+      (Array.isArray(r.payments) && r.payments.some(p => p && Number(p.amount) > 0.01)) ||
+      paySt === "pago_total" ||
+      paySt === "pago" ||
+      paySt === "paid" ||
+      paySt === "sinal_pago" ||
+      paySt === "parcial";
+    const hasPhysicalOrDigitalCheckinOrCheckout = Boolean(
       r.actualCheckinAt ||
       r.actualCheckinTime ||
       r.checkedInAt ||
+      r.checkinDone ||
+      r.checkedIn ||
       r.guestSelfCheckin ||
       r.guestArrived ||
       r.arrivedAt ||
+      r.keyDelivered ||
+      r.accessLiberated ||
+      r.doorPasswordSent ||
       r.fnhrCompleted ||
       r.preCheckinCompleted ||
+      r.hasPreCheckin ||
+      r.fnrhSignedAt ||
+      r.fnrhDocumentUuid ||
+      r.fnrhPdfUrl ||
+      r.hadCompletedCheckinBefore ||
+      r.checkoutDone ||
+      r.actualCheckoutAt ||
+      r.checkedOutAt ||
+      r.digitalCheckoutAt ||
+      r.earlyCheckout ||
+      r.earlyCheckoutDate ||
+      r.earlyCheckoutReleasedAt ||
       (Array.isArray(r.guests) &&
-        r.guests.some(g => g && (g.hasCompletedCheckin || g.entryAuthorized || g.checkinCompletedAt)))
+        r.guests.some(g => g && (g.hasCompletedCheckin || g.hadCompletedCheckinBefore || g.entryAuthorized || g.checkinCompletedAt || g.fnrhSignedAt)))
     );
-    return isOtaOrB2b || isFaturadoOrCollect || hasPaidEvidence || hasPhysicalOrDigitalCheckin;
+    const hasLinkedMinibarRecords = Boolean(
+      (Array.isArray(db?.minibarOrders) && db.minibarOrders.some(o =>
+        o && o.paymentStatus !== "cancelado" && (
+          (r.code && o.reservationCode === r.code) ||
+          (r.id && String(o.reservationId) === String(r.id))
+        )
+      )) ||
+      (Array.isArray(db?.minibarInspections) && db.minibarInspections.some(i =>
+        i && !i.isSkipMark && (
+          (r.code && i.reservationCode === r.code) ||
+          (r.id && String(i.reservationId) === String(r.id))
+        )
+      ))
+    );
+    return isOtaOrB2b || isFaturadoOrCollect || hasPaidEvidence || hasPhysicalOrDigitalCheckinOrCheckout || hasLinkedMinibarRecords;
   }
   return true;
 }
@@ -134125,8 +134959,10 @@ function getReservationCanonicalActualCheckoutIso(resv) {
   return String(
     resv?.actualCheckoutAt ||
       resv?.earlyCheckoutReleasedAt ||
+      resv?.earlyCheckoutAt ||
       resv?.checkedOutAt ||
       resv?.digitalCheckoutAt ||
+      resv?.checkoutReportedAt ||
       ""
   ).trim();
 }
@@ -134301,9 +135137,17 @@ function findLastDepartedReservationForFlat(flatNumber, todayStr, excludeCode = 
     const rCode = String(r.code || (r.id ? `RES-${r.id}` : "")).trim();
     if (excludeCode && rCode === String(excludeCode).trim()) return false;
 
-    const effectiveOutDate = String(r.earlyCheckoutDate || getReservationActualCheckoutDateBr(r) || r.checkoutDate || "");
+    const effectiveOutDate = String(
+      normalizeMinibarDateYmd(r.earlyCheckoutDate) ||
+        getReservationActualCheckoutDateBr(r) ||
+        normalizeMinibarDateYmd(r.checkoutDate) ||
+        ""
+    );
     if (effectiveOutDate && effectiveOutDate < todayStr) return true;
-    if (isReservationCheckoutToday(r, todayStr) && isReservationOrFlatCheckedOut(db, r, r.flatId, flatStr)) {
+    if (
+      isReservationCheckoutToday(r, todayStr) &&
+      (isReservationOrFlatCheckedOut(db, r, r.flatId, flatStr) || isReservationClosedCheckoutStatus(r))
+    ) {
       return true;
     }
     return false;
@@ -134542,14 +135386,12 @@ function findActiveOrRecentReservationForFlat(flatNumber, options = {}) {
 
   // 1. Hóspede em trânsito (entrou ANTES de hoje e sai DEPOIS de hoje, sem saída antecipada concluída)
   const inHouseStayover = validReservations.find(r => {
-    const cinDate = String(r.checkinDate || "").trim().slice(0, 10);
-    const coutDate = String(r.checkoutDate || "").trim().slice(0, 10);
+    const cinDate = normalizeMinibarDateYmd(r.checkinDate);
+    const coutDate = normalizeMinibarDateYmd(r.checkoutDate);
     if (!(cinDate && coutDate && cinDate < todayStr && coutDate > todayStr)) return false;
     if (isReservationCheckoutToday(r, todayStr)) return false;
-    const isClosedCheckout = Boolean(
-      r.checkoutDone || r.earlyCheckout || r.status === "completed" || r.status === "checked_out"
-    );
-    const earlyCoutDate = String(r.earlyCheckoutDate || "").trim().slice(0, 10);
+    const isClosedCheckout = isReservationClosedCheckoutStatus(r);
+    const earlyCoutDate = normalizeMinibarDateYmd(r.earlyCheckoutDate);
     if (earlyCoutDate && earlyCoutDate < todayStr && isClosedCheckout) return false;
     const actualDateBr = getReservationActualCheckoutDateBr(r);
     if (actualDateBr && actualDateBr < todayStr && (isClosedCheckout || actualDateBr >= coutDate)) return false;
@@ -134557,9 +135399,11 @@ function findActiveOrRecentReservationForFlat(flatNumber, options = {}) {
   });
   if (inHouseStayover) return inHouseStayover;
 
-  const checkoutToday = validReservations.find(r => isReservationCheckoutToday(r, todayStr));
+  const checkoutToday = pickBestCheckoutReservationForFlat(validReservations, flatStr, todayStr, {
+    allowCarryover: Boolean(options.forRestockerStatus)
+  });
   const checkinToday = validReservations.find(
-    r => String(r.checkinDate || "").trim().slice(0, 10) === todayStr && !isReservationCheckoutToday(r, todayStr)
+    r => normalizeMinibarDateYmd(r.checkinDate) === todayStr && !isReservationCheckoutToday(r, todayStr)
   );
 
   // 2. No painel de reposição (forRestockerStatus):
@@ -146522,22 +147366,22 @@ app.get(["/api/minibar/inspections/flats-status", "/api/anserve/flats-status"], 
         : [];
 
       const inHouseStayover = validFlatReservations.find(r => {
-        const cinDate = String(r.checkinDate || "").trim().slice(0, 10);
-        const coutDate = String(r.checkoutDate || "").trim().slice(0, 10);
+        const cinDate = normalizeMinibarDateYmd(r.checkinDate);
+        const coutDate = normalizeMinibarDateYmd(r.checkoutDate);
         if (!(cinDate && coutDate && cinDate < todayStr && coutDate > todayStr)) return false;
         if (isReservationCheckoutToday(r, todayStr)) return false;
-        const isClosedCheckout = Boolean(
-          r.checkoutDone || r.earlyCheckout || r.status === "completed" || r.status === "checked_out"
-        );
-        const earlyCoutDate = String(r.earlyCheckoutDate || "").trim().slice(0, 10);
+        const isClosedCheckout = isReservationClosedCheckoutStatus(r);
+        const earlyCoutDate = normalizeMinibarDateYmd(r.earlyCheckoutDate);
         if (earlyCoutDate && earlyCoutDate < todayStr && isClosedCheckout) return false;
         const actualDateBr = getReservationActualCheckoutDateBr(r);
         if (actualDateBr && actualDateBr < todayStr && (isClosedCheckout || actualDateBr >= coutDate)) return false;
         return true;
       });
-      const checkoutTodayRes = validFlatReservations.find(r => isReservationCheckoutToday(r, todayStr));
+      const checkoutTodayRes = pickBestCheckoutReservationForFlat(validFlatReservations, flatNum, todayStr, {
+        allowCarryover: true
+      });
       const checkinTodayRes = validFlatReservations.find(
-        r => String(r.checkinDate || "").trim().slice(0, 10) === todayStr && !isReservationCheckoutToday(r, todayStr)
+        r => normalizeMinibarDateYmd(r.checkinDate) === todayStr && !isReservationCheckoutToday(r, todayStr)
       );
 
       const doneSummaryEntry = Array.isArray(checkoutSummary?.doneCheckouts)
@@ -146626,6 +147470,7 @@ app.get(["/api/minibar/inspections/flats-status", "/api/anserve/flats-status"], 
         Boolean(
           doneSummaryEntry ||
             (resActive && isReservationOrFlatCheckedOut(db, resActive, resActive.flatId, flatNum)) ||
+            (resActive && isReservationClosedCheckoutStatus(resActive)) ||
             statement?.isCheckedOut
         );
       const resolvedCheckoutTime = isCheckedOutToday
@@ -146667,6 +147512,7 @@ app.get(["/api/minibar/inspections/flats-status", "/api/anserve/flats-status"], 
             totalLaunchedAmount: lastDepartedStatement ? lastDepartedStatement.totalLaunchedAmount : 0,
             pendingBalance: lastDepartedStatement ? lastDepartedStatement.pendingBalance : 0,
             hadPriorConsumptionWhatsapp: Boolean(lastDepartedStatement?.hadPriorConsumptionWhatsapp),
+            hasFinalCheckoutInspection: Boolean(lastDepartedStatement?.hasFinalCheckoutInspection),
             dailyLaunches: lastDepartedStatement ? lastDepartedStatement.dailyLaunches : [],
             consumedCourtesyItems: lastDepartedStatement ? lastDepartedStatement.consumedCourtesyItems : [],
             welcomeKitSummary: lastDepartedStatement
