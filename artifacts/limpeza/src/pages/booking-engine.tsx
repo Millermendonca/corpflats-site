@@ -670,6 +670,22 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
               : prev
           )
         }
+        const pr = data?.planRestrictions
+        if (pr?.with_breakfast?.closed && !pr?.room_only?.closed) {
+          setRatePlan("room_only")
+          setRooms((prev) =>
+            prev.some((r) => r.ratePlan === "with_breakfast")
+              ? prev.map((r) => (r.ratePlan === "with_breakfast" ? { ...r, ratePlan: "room_only" } : r))
+              : prev
+          )
+        } else if (pr?.room_only?.closed && !pr?.with_breakfast?.closed) {
+          setRatePlan("with_breakfast")
+          setRooms((prev) =>
+            prev.some((r) => r.ratePlan === "room_only")
+              ? prev.map((r) => (r.ratePlan === "room_only" ? { ...r, ratePlan: "with_breakfast" } : r))
+              : prev
+          )
+        }
       })
       .catch((err) => {
         if (err?.name === "AbortError" || controller.signal.aborted) return
@@ -732,10 +748,23 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
     isAvailabilityReady && typeof availabilityData?.totalAvailableFlats === "number"
       ? availabilityData.totalAvailableFlats
       : null
-  const isSoldOut = availableFlatsCount !== null && availableFlatsCount === 0
+  const isWithBreakfastClosed = Boolean(
+    isAvailabilityReady && availabilityData?.planRestrictions?.with_breakfast?.closed
+  )
+  const isRoomOnlyClosed = Boolean(
+    isAvailabilityReady && availabilityData?.planRestrictions?.room_only?.closed
+  )
+  const isAllPlansClosed = Boolean(
+    isAvailabilityReady &&
+      (availabilityData?.planRestrictions?.allPlansClosed || (isWithBreakfastClosed && isRoomOnlyClosed))
+  )
+  const isSelectedPlanClosed =
+    (ratePlan === "with_breakfast" && isWithBreakfastClosed) ||
+    (ratePlan === "room_only" && isRoomOnlyClosed)
+  const isSoldOut = (availableFlatsCount !== null && availableFlatsCount === 0) || isAllPlansClosed
   const hasInsufficientFlats =
-    availableFlatsCount !== null && availableFlatsCount > 0 && rooms.length > availableFlatsCount
-  const isBookingBlocked = isSoldOut || hasInsufficientFlats
+    !isAllPlansClosed && availableFlatsCount !== null && availableFlatsCount > 0 && rooms.length > availableFlatsCount
+  const isBookingBlocked = isSoldOut || hasInsufficientFlats || isSelectedPlanClosed
 
   // Regra de corte temporal (padrão 12:00 em America/Sao_Paulo) para reservas com check-in hoje + controle de 3º hóspede
   const nowObj = new Date()
@@ -1063,6 +1092,17 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
       return
     }
     const activePlan = overridePlan || ratePlan
+    if ((activePlan === "with_breakfast" && isWithBreakfastClosed) || (activePlan === "room_only" && isRoomOnlyClosed)) {
+      const blockedLabel = activePlan === "with_breakfast" ? "Com Café da Manhã" : "Sem Café"
+      toast({
+        variant: "destructive",
+        title: `Plano ${blockedLabel} indisponível nestas datas`,
+        description: isAllPlansClosed
+          ? "As vendas estão fechadas para o período selecionado. Tente alterar as datas."
+          : `Selecione o plano ${activePlan === "with_breakfast" ? "Sem Café" : "Com Café"} para continuar.`,
+      })
+      return
+    }
     if (overridePlan) setRatePlan(overridePlan)
     preloadBookingFunnelModal()
     setHasOpenedFunnel(true)
@@ -1985,11 +2025,27 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                 <div className="space-y-1.5">
                   {/* Opção 1: COM CAFÉ (com miniatura WebP 160w de 3.4 KB) */}
                   <div
-                    onClick={() => setRatePlan("with_breakfast")}
-                    className={`cursor-pointer p-2.5 sm:p-3 rounded-xl border transition-all flex items-center justify-between ${
-                      ratePlan === "with_breakfast"
-                        ? "border-[#0F3D4C] bg-gradient-to-b from-[#0F3D4C]/[0.05] to-[#C5A059]/[0.07] text-[#091E26] ring-2 ring-[#C5A059]/35 shadow-xs"
-                        : "border-[#E7E0D5] hover:border-[#C5A059] bg-white text-[#1E293B]"
+                    role="button"
+                    tabIndex={isWithBreakfastClosed ? -1 : 0}
+                    aria-disabled={isWithBreakfastClosed}
+                    aria-pressed={!isWithBreakfastClosed && ratePlan === "with_breakfast"}
+                    onClick={() => {
+                      if (isWithBreakfastClosed) return
+                      setRatePlan("with_breakfast")
+                    }}
+                    onKeyDown={(e) => {
+                      if (isWithBreakfastClosed) return
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault()
+                        setRatePlan("with_breakfast")
+                      }
+                    }}
+                    className={`p-2.5 sm:p-3 rounded-xl border transition-all flex items-center justify-between ${
+                      isWithBreakfastClosed
+                        ? "cursor-not-allowed border-rose-200 bg-rose-50/50 text-slate-400 opacity-75"
+                        : ratePlan === "with_breakfast"
+                        ? "cursor-pointer border-[#0F3D4C] bg-gradient-to-b from-[#0F3D4C]/[0.05] to-[#C5A059]/[0.07] text-[#091E26] ring-2 ring-[#C5A059]/35 shadow-xs"
+                        : "cursor-pointer border-[#E7E0D5] hover:border-[#C5A059] bg-white text-[#1E293B]"
                     }`}
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
@@ -1997,7 +2053,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation()
-                          setRatePlan("with_breakfast")
+                          if (!isWithBreakfastClosed) setRatePlan("with_breakfast")
                           setBreakfastZoomOpen(true)
                         }}
                         aria-label="Ampliar foto do café da manhã servido no flat"
@@ -2012,67 +2068,113 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                           loading="lazy"
                           decoding="async"
                           fetchPriority="low"
-                          className="w-14 h-10.5 aspect-[4/3] object-cover block group-hover/bf:scale-105 transition-transform"
+                          className={`w-14 h-10.5 aspect-[4/3] object-cover block group-hover/bf:scale-105 transition-transform ${isWithBreakfastClosed ? "grayscale opacity-60" : ""}`}
                         />
                       </button>
                       <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 leading-none">
-                          <span className="font-extrabold text-xs text-[#091E26]">COM CAFÉ</span>
-                          {ratePlan === "with_breakfast" && (
+                        <div className="flex items-center gap-1.5 flex-wrap leading-none">
+                          <span className={`font-extrabold text-xs ${isWithBreakfastClosed ? "text-slate-500 line-through" : "text-[#091E26]"}`}>COM CAFÉ</span>
+                          {isWithBreakfastClosed ? (
+                            <span className="inline-flex items-center gap-0.5 text-[9px] font-bold text-rose-700 bg-rose-100 border border-rose-300 px-1.5 py-0.5 rounded leading-none">
+                              <Ban className="w-2.5 h-2.5" aria-hidden="true" />
+                              Indisponível nestas datas
+                            </span>
+                          ) : ratePlan === "with_breakfast" && (
                             <span className="text-[8.5px] font-bold text-[#091E26] bg-[#C5A059]/25 border border-[#C5A059]/50 px-1.5 py-0.5 rounded leading-none">Ativa</span>
                           )}
                         </div>
-                        <p className="text-[10.5px] text-[#5B6673] leading-tight mt-0.5">No flat das 05:00 às 09:30</p>
+                        <p className="text-[10.5px] text-[#5B6673] leading-tight mt-0.5">
+                          {isWithBreakfastClosed ? "Serviço de café suspenso no período selecionado" : "No flat das 05:00 às 09:30"}
+                        </p>
                       </div>
                     </div>
                     <div className="text-right shrink-0 pl-2">
-                      {otaWithBreakfastDailyRate > withBreakfastConfig.dailyRate && (
-                        <div translate="no" className="text-[10px] text-[#5B6673]/75 line-through leading-none mb-0.5" title="Valor no Booking e Airbnb">
-                          R$ {formatBrl(otaWithBreakfastDailyRate)}
-                        </div>
+                      {isWithBreakfastClosed ? (
+                        <span className="text-[10px] font-bold text-rose-700 block">Fechado</span>
+                      ) : (
+                        <>
+                          {otaWithBreakfastDailyRate > withBreakfastConfig.dailyRate && (
+                            <div translate="no" className="text-[10px] text-[#5B6673]/75 line-through leading-none mb-0.5" title="Valor no Booking e Airbnb">
+                              R$ {formatBrl(otaWithBreakfastDailyRate)}
+                            </div>
+                          )}
+                          <div translate="no" className="font-extrabold text-xs sm:text-sm text-[#091E26] leading-none">
+                            R$ {formatBrl(withBreakfastConfig.dailyRate)}
+                          </div>
+                          <span className="text-[9px] text-[#5B6673] block mt-0.5">/ noite no <span translate="no">PIX</span></span>
+                        </>
                       )}
-                      <div translate="no" className="font-extrabold text-xs sm:text-sm text-[#091E26] leading-none">
-                        R$ {formatBrl(withBreakfastConfig.dailyRate)}
-                      </div>
-                      <span className="text-[9px] text-[#5B6673] block mt-0.5">/ noite no <span translate="no">PIX</span></span>
                     </div>
                   </div>
 
                   {/* Opção 2: SEM CAFÉ */}
                   <div
-                    onClick={() => setRatePlan("room_only")}
-                    className={`cursor-pointer p-2.5 sm:p-3 rounded-xl border transition-all flex items-center justify-between ${
-                      ratePlan === "room_only"
-                        ? "border-[#0F3D4C] bg-gradient-to-b from-[#0F3D4C]/[0.05] to-[#C5A059]/[0.07] text-[#091E26] ring-2 ring-[#C5A059]/35 shadow-xs"
-                        : "border-[#E7E0D5] hover:border-[#C5A059] bg-white text-[#1E293B]"
+                    role="button"
+                    tabIndex={isRoomOnlyClosed ? -1 : 0}
+                    aria-disabled={isRoomOnlyClosed}
+                    aria-pressed={!isRoomOnlyClosed && ratePlan === "room_only"}
+                    onClick={() => {
+                      if (isRoomOnlyClosed) return
+                      setRatePlan("room_only")
+                    }}
+                    onKeyDown={(e) => {
+                      if (isRoomOnlyClosed) return
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault()
+                        setRatePlan("room_only")
+                      }
+                    }}
+                    className={`p-2.5 sm:p-3 rounded-xl border transition-all flex items-center justify-between ${
+                      isRoomOnlyClosed
+                        ? "cursor-not-allowed border-rose-200 bg-rose-50/50 text-slate-400 opacity-75"
+                        : ratePlan === "room_only"
+                        ? "cursor-pointer border-[#0F3D4C] bg-gradient-to-b from-[#0F3D4C]/[0.05] to-[#C5A059]/[0.07] text-[#091E26] ring-2 ring-[#C5A059]/35 shadow-xs"
+                        : "cursor-pointer border-[#E7E0D5] hover:border-[#C5A059] bg-white text-[#1E293B]"
                     }`}
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
                       <div className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
-                        ratePlan === "room_only" ? "bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/45" : "bg-[#FAF7F2] border border-[#E7E0D5] text-[#5B6673]"
+                        isRoomOnlyClosed
+                          ? "bg-rose-100 border border-rose-200 text-rose-500"
+                          : ratePlan === "room_only"
+                          ? "bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/45"
+                          : "bg-[#FAF7F2] border border-[#E7E0D5] text-[#5B6673]"
                       }`}>
                         <Building2 className="w-3.5 h-3.5" aria-hidden="true" />
                       </div>
                       <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 leading-none">
-                          <span className="font-extrabold text-xs text-[#091E26]">SEM CAFÉ</span>
-                          {ratePlan === "room_only" && (
+                        <div className="flex items-center gap-1.5 flex-wrap leading-none">
+                          <span className={`font-extrabold text-xs ${isRoomOnlyClosed ? "text-slate-500 line-through" : "text-[#091E26]"}`}>SEM CAFÉ</span>
+                          {isRoomOnlyClosed ? (
+                            <span className="inline-flex items-center gap-0.5 text-[9px] font-bold text-rose-700 bg-rose-100 border border-rose-300 px-1.5 py-0.5 rounded leading-none">
+                              <Ban className="w-2.5 h-2.5" aria-hidden="true" />
+                              Indisponível nestas datas
+                            </span>
+                          ) : ratePlan === "room_only" && (
                             <span className="text-[8.5px] font-bold text-[#091E26] bg-[#C5A059]/25 border border-[#C5A059]/50 px-1.5 py-0.5 rounded leading-none">Ativa</span>
                           )}
                         </div>
-                        <p className="text-[10.5px] text-[#5B6673] truncate mt-0.5">Somente hospedagem</p>
+                        <p className="text-[10.5px] text-[#5B6673] truncate mt-0.5">
+                          {isRoomOnlyClosed ? "Indisponível no período selecionado" : "Somente hospedagem"}
+                        </p>
                       </div>
                     </div>
                     <div className="text-right shrink-0 pl-2">
-                      {otaRoomOnlyDailyRate > roomOnlyConfig.dailyRate && (
-                        <div translate="no" className="text-[10px] text-[#5B6673]/75 line-through leading-none mb-0.5" title="Valor no Booking e Airbnb">
-                          R$ {formatBrl(otaRoomOnlyDailyRate)}
-                        </div>
+                      {isRoomOnlyClosed ? (
+                        <span className="text-[10px] font-bold text-rose-700 block">Fechado</span>
+                      ) : (
+                        <>
+                          {otaRoomOnlyDailyRate > roomOnlyConfig.dailyRate && (
+                            <div translate="no" className="text-[10px] text-[#5B6673]/75 line-through leading-none mb-0.5" title="Valor no Booking e Airbnb">
+                              R$ {formatBrl(otaRoomOnlyDailyRate)}
+                            </div>
+                          )}
+                          <div translate="no" className="font-extrabold text-xs sm:text-sm text-[#091E26] leading-none">
+                            R$ {formatBrl(roomOnlyConfig.dailyRate)}
+                          </div>
+                          <span className="text-[9px] text-[#5B6673] block mt-0.5">/ noite no <span translate="no">PIX</span></span>
+                        </>
                       )}
-                      <div translate="no" className="font-extrabold text-xs sm:text-sm text-[#091E26] leading-none">
-                        R$ {formatBrl(roomOnlyConfig.dailyRate)}
-                      </div>
-                      <span className="text-[9px] text-[#5B6673] block mt-0.5">/ noite no <span translate="no">PIX</span></span>
                     </div>
                   </div>
                 </div>

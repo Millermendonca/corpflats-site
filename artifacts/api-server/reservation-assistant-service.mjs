@@ -739,13 +739,17 @@ export function buildPublicFlatProfile(flat, db = null) {
 
 /**
  * Verifica se um flat está livre em um intervalo [checkin, checkout).
+ * Respeita reservas ativas, holds de modificação, bloqueios físicos (db.roomBlocks),
+ * ordens de serviço impeditivas (db.serviceOrders) e manutenção do flat.
  */
 export function isFlatAvailableInPeriod(db, flat, checkin, checkout, options = {}) {
   if (!flat || flat.isActive === false) return false;
   const stFlat = String(flat.status || "").toLowerCase();
   if (stFlat === "maintenance" || stFlat === "manutencao_bloqueada") return false;
+  if (String(flat.maintenanceStatus || "").toLowerCase() === "em_manutencao") return false;
 
   const flatNum = String(flat.number || flat.id || "");
+  const flatIdStr = flat.id != null ? String(flat.id) : "";
   if (Array.isArray(options.excludeFlatNumbers) && options.excludeFlatNumbers.map(String).includes(flatNum)) {
     return false;
   }
@@ -760,6 +764,9 @@ export function isFlatAvailableInPeriod(db, flat, checkin, checkout, options = {
     if (["cancelada", "cancelado", "cancelled", "expirada", "expired", "completed", "checked_out", "finalizada", "concluida", "checkout", "no_show"].includes(st)) {
       return false;
     }
+    if (r.checkoutDone === true || r.checkedOut === true || r.checkoutConfirmed === true || Boolean(r.actualCheckoutAt) || Boolean(r.checkoutAt)) {
+      return false;
+    }
     const holdExp = r.expiresAt || r.holdExpiresAt;
     if (
       (st === "pre_reserva" || st === "pendente" || r.isPreReservation) &&
@@ -770,15 +777,69 @@ export function isFlatAvailableInPeriod(db, flat, checkin, checkout, options = {
     ) {
       return false;
     }
-    if (String(r.flatNumber || r.flatId || "") !== flatNum && String(r.flatId || "") !== String(flat.id || "")) {
-      return false;
+    const matchesFlat =
+      String(r.flatNumber || r.flatId || "") === flatNum ||
+      (flatIdStr && String(r.flatId || "") === flatIdStr);
+    if (matchesFlat) {
+      const rIn = String(r.checkinDate || "").slice(0, 10);
+      const rOut = String(r.checkoutDate || "").slice(0, 10);
+      if (checkin < rOut && checkout > rIn) return true;
     }
-    const rIn = String(r.checkinDate || "").slice(0, 10);
-    const rOut = String(r.checkoutDate || "").slice(0, 10);
-    return checkin < rOut && checkout > rIn;
+    if (r.pendingModification && (r.pendingModification.status === "pending" || r.pendingModification.status === "pending_payment")) {
+      if (!r.pendingModification.expiresAt || new Date(r.pendingModification.expiresAt).getTime() >= nowMs) {
+        const pHoldIn = String(r.pendingModification.newCheckinDate || r.pendingModification.proposedCheckinDate || "").slice(0, 10);
+        const pHoldOut = String(r.pendingModification.newCheckoutDate || r.pendingModification.proposedCheckoutDate || "").slice(0, 10);
+        const pHoldFlatNum = String(r.pendingModification.newFlatNumber || r.pendingModification.proposedFlatNumber || "");
+        const pHoldFlatId = String(r.pendingModification.newFlatId || r.pendingModification.proposedFlatId || "");
+        const holdMatches =
+          (pHoldFlatNum && pHoldFlatNum === flatNum) ||
+          (flatIdStr && pHoldFlatId && pHoldFlatId === flatIdStr);
+        if (holdMatches && pHoldIn && pHoldOut && checkin < pHoldOut && checkout > pHoldIn) {
+          return true;
+        }
+      }
+    }
+    return false;
   });
 
-  return !hasConflict;
+  if (hasConflict) return false;
+
+  const roomBlocks = Array.isArray(db?.roomBlocks) ? db.roomBlocks : [];
+  const hasRoomBlock = roomBlocks.some((b) => {
+    if (!b) return false;
+    const bStatus = String(b.status || "").toLowerCase();
+    if (["cancelled", "cancelada", "cancelado", "deleted", "inactive"].includes(bStatus)) return false;
+    const matchesBlockFlat =
+      (b.flatNumber != null && String(b.flatNumber) === flatNum) ||
+      (flatIdStr && b.flatId != null && String(b.flatId) === flatIdStr);
+    if (!matchesBlockFlat) return false;
+    const bStart = String(b.startDate || "").slice(0, 10);
+    const bEnd = String(b.endDate || "").slice(0, 10);
+    return Boolean(bStart && bEnd && bStart < checkout && bEnd > checkin);
+  });
+  if (hasRoomBlock) return false;
+
+  const serviceOrders = Array.isArray(db?.serviceOrders) ? db.serviceOrders : [];
+  const hasServiceOrderBlock = serviceOrders.some((order) => {
+    if (!order || order.status !== "active") return false;
+    const orderFlats = Array.isArray(order.flats) ? order.flats : [];
+    return orderFlats.some((oflat) => {
+      if (!oflat || oflat.blockDismissed) return false;
+      const oStatus = oflat.status || "in_progress";
+      if (oStatus !== "in_progress" && oStatus !== "active" && !(oStatus === "pending" && (order.blockFlats || order.interdictFlats))) {
+        return false;
+      }
+      const matchesOrderFlat =
+        (oflat.flatNumber != null && String(oflat.flatNumber) === flatNum) ||
+        (flatIdStr && oflat.flatId != null && String(oflat.flatId) === flatIdStr);
+      if (!matchesOrderFlat) return false;
+      const oStart = String(oflat.startedAt || order.startedAt || order.createdAt || "").slice(0, 10);
+      const oEnd = String(oflat.estimatedFinishAt || order.estimatedFinishAt || "").slice(0, 10);
+      return Boolean(oStart && oStart < checkout && (!oEnd || oEnd > checkin));
+    });
+  });
+
+  return !hasServiceOrderBlock;
 }
 
 /**

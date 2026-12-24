@@ -47,6 +47,7 @@ import {
   isFullPersonName,
   resolveKnownFullNameForPhone
 } from "./reservation-assistant-service.mjs";
+import { evaluateStayPlanStopSell } from "./wbp/ari-sync.mjs";
 
 export {
   DEFAULT_RESERVATION_ASSISTANT_CONFIG,
@@ -3086,28 +3087,54 @@ function handleCheckAvailability(db, args = {}) {
     }
   });
 
+  (db?.serviceOrders || []).forEach(order => {
+    if (!order || order.status !== "active") return;
+    const orderFlats = Array.isArray(order.flats) ? order.flats : [];
+    for (const oflat of orderFlats) {
+      if (!oflat || oflat.blockDismissed) continue;
+      const oStatus = oflat.status || "in_progress";
+      if (oStatus !== "in_progress" && oStatus !== "active" && !(oStatus === "pending" && (order.blockFlats || order.interdictFlats))) continue;
+      const oStart = String(oflat.startedAt || order.startedAt || order.createdAt || "").slice(0, 10);
+      const oEnd = String(oflat.estimatedFinishAt || order.estimatedFinishAt || "").slice(0, 10);
+      if (oStart && oStart < outDate && (!oEnd || oEnd > inDate)) {
+        if (oflat.flatId != null) busyFlatSet.add(String(oflat.flatId));
+        if (oflat.flatNumber != null) busyFlatSet.add(String(oflat.flatNumber));
+      }
+    }
+  });
+
   // 3. Unidades habitacionais disponíveis (ordenadas numericamente)
   const rawUnits = (Array.isArray(db?.flats) && db.flats.length > 0) ? db.flats : (db?.rooms || []);
-  const allFlats = rawUnits.filter(f => !f.status || f.status !== "manutencao_bloqueada");
+  const allFlats = rawUnits.filter(
+    f => f && f.isActive !== false && f.status !== "manutencao_bloqueada" && f.maintenanceStatus !== "em_manutencao"
+  );
   const siteCfg = db?.siteConfig || {};
   const maxCapacity = siteCfg?.extraBedConfig?.enabled ? (siteCfg.extraBedConfig.maxGuests || 3) : 2;
+  const aiStopSell = evaluateStayPlanStopSell(db, inDate, outDate);
 
-  const availableFlats = allFlats
-    .filter(f => {
-      const isBusy = (f.id != null && busyFlatSet.has(String(f.id))) || (f.number != null && busyFlatSet.has(String(f.number)));
-      if (isBusy) return false;
-      if (guests > maxCapacity) return false;
-      return true;
-    })
-    .sort((a, b) => (Number(a.number) || 0) - (Number(b.number) || 0));
+  const availableFlats = aiStopSell.allPlansClosed
+    ? []
+    : allFlats
+        .filter(f => {
+          const isBusy = (f.id != null && busyFlatSet.has(String(f.id))) || (f.number != null && busyFlatSet.has(String(f.number)));
+          if (isBusy) return false;
+          if (guests > maxCapacity) return false;
+          return true;
+        })
+        .sort((a, b) => (Number(a.number) || 0) - (Number(b.number) || 0));
 
   return {
     success: true,
-    available: availableFlats.length > 0,
+    available: availableFlats.length > 0 && !aiStopSell.allPlansClosed,
     totalAvailable: availableFlats.length,
     checkIn: inDate,
     checkOut: outDate,
     guests,
+    planRestrictions: {
+      with_breakfast: { closed: aiStopSell.withBreakfastClosed, available: aiStopSell.withBreakfastAvailable && availableFlats.length > 0, blockedDates: aiStopSell.comCafeBlockedDates },
+      room_only: { closed: aiStopSell.roomOnlyClosed, available: aiStopSell.roomOnlyAvailable && availableFlats.length > 0, blockedDates: aiStopSell.semCafeBlockedDates },
+      allPlansClosed: aiStopSell.allPlansClosed
+    },
     flats: availableFlats.map(f => {
       const info = getFlatAmenitiesInfo(f);
       return {
@@ -3158,6 +3185,18 @@ function handleCalculateQuote(db, args = {}) {
     return {
       error: "MAX_STAY_EXCEEDED",
       message: "O período máximo para cotação automatizada é de 90 noites."
+    };
+  }
+
+  const aiQuoteStopSell = evaluateStayPlanStopSell(db, inDate, outDate);
+  if (aiQuoteStopSell.isPlanClosed(ratePlan)) {
+    const isComPlan = ratePlan === "with_breakfast" || ratePlan === "com_cafe";
+    return {
+      error: "PLAN_STOP_SELL_BLOCKED",
+      blockedPlan: isComPlan ? "with_breakfast" : "room_only",
+      blockedDates: isComPlan ? aiQuoteStopSell.comCafeBlockedDates : aiQuoteStopSell.semCafeBlockedDates,
+      alternativePlanAvailable: isComPlan ? aiQuoteStopSell.roomOnlyAvailable : aiQuoteStopSell.withBreakfastAvailable,
+      message: `O plano ${isComPlan ? "Com Café da Manhã" : "Sem Café"} está fechado (Stop-Sell) no período de ${inDate} a ${outDate}.`
     };
   }
 
@@ -3322,6 +3361,30 @@ function createPreReservationSync(db, args = {}) {
     return {
       error: "FLAT_UNAVAILABLE",
       message: `O Flat ${flat.number} já possui reserva ou bloqueio para o período selecionado.`
+    };
+  }
+
+  const hasRoomBlockSync = (db?.roomBlocks || []).some(b => {
+    if (!b) return false;
+    if (String(b.flatId) !== String(flat.id) && String(b.flatNumber) !== String(flat.number)) return false;
+    return b.startDate < outDate && b.endDate > inDate;
+  });
+  if (hasRoomBlockSync) {
+    return {
+      error: "FLAT_UNAVAILABLE",
+      message: `O Flat ${flat.number} possui bloqueio de manutenção/administrativo para o período selecionado.`
+    };
+  }
+
+  const syncStopSell = evaluateStayPlanStopSell(db, inDate, outDate);
+  if (syncStopSell.isPlanClosed(ratePlan)) {
+    const isComPlan = ratePlan === "with_breakfast" || ratePlan === "com_cafe";
+    return {
+      error: "PLAN_STOP_SELL_BLOCKED",
+      blockedPlan: isComPlan ? "with_breakfast" : "room_only",
+      blockedDates: isComPlan ? syncStopSell.comCafeBlockedDates : syncStopSell.semCafeBlockedDates,
+      alternativePlanAvailable: isComPlan ? syncStopSell.roomOnlyAvailable : syncStopSell.withBreakfastAvailable,
+      message: `O plano ${isComPlan ? "Com Café da Manhã" : "Sem Café"} está fechado (Stop-Sell) para o período de ${inDate} a ${outDate}.`
     };
   }
 

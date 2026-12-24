@@ -10,7 +10,12 @@ import {
   Layers,
   Send,
   RotateCcw,
-  AlertCircle
+  AlertCircle,
+  Lock,
+  Unlock,
+  Coffee,
+  BedDouble,
+  Ban,
 } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -20,6 +25,7 @@ import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { RestrictionConfig } from "./types";
+import type { ActiveStopSellRange } from "./AvailabilityBlocksPanel";
 
 type DeltaFieldKey =
   | "rate"
@@ -66,7 +72,17 @@ const PLAN_LABELS: Record<RestrictionConfig["planId"], string> = {
   com_cafe: "Com Café",
 };
 
-export const RestrictionsTab: React.FC = () => {
+interface RestrictionsTabProps {
+  onUpdated?: () => void | Promise<void>;
+}
+
+function formatBrDateCompact(iso: string): string {
+  if (!iso || iso.length < 10) return iso || "";
+  const [y, m, d] = iso.slice(0, 10).split("-");
+  return `${d}/${m}/${y}`;
+}
+
+export const RestrictionsTab: React.FC<RestrictionsTabProps> = ({ onUpdated }) => {
   const [restrictions, setRestrictions] = useState<RestrictionConfig>({
     dateStart: new Date().toISOString().substring(0, 10),
     dateEnd: new Date(Date.now() + 7 * 86400000).toISOString().substring(0, 10),
@@ -87,6 +103,8 @@ export const RestrictionsTab: React.FC = () => {
   const [selectedFields, setSelectedFields] = useState<SelectedFieldsMap>({ ...EMPTY_SELECTED_FIELDS });
   const [independentMinStay, setIndependentMinStay] = useState(false);
   const [queuedRules, setQueuedRules] = useState<QueuedRestrictionRule[]>([]);
+  const [activeStopSellRanges, setActiveStopSellRanges] = useState<ActiveStopSellRange[]>([]);
+  const [unlockingRangeId, setUnlockingRangeId] = useState<string | null>(null);
   const [recentTasks, setRecentTasks] = useState<ChannexTaskPreview[]>([]);
   const [savedSuccess, setSavedSuccess] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
@@ -191,6 +209,9 @@ export const RestrictionsTab: React.FC = () => {
     fetch("/api/wbp/restrictions")
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
+        if (Array.isArray(data?.activeStopSellRanges)) {
+          setActiveStopSellRanges(data.activeStopSellRanges);
+        }
         if (data?.restrictions?.defaults) {
           const def = data.restrictions.defaults;
           setRawInputs({});
@@ -330,17 +351,22 @@ export const RestrictionsTab: React.FC = () => {
         body: JSON.stringify(payload),
       });
       if (res.ok) {
+        const resData = await res.json().catch(() => null);
+        if (Array.isArray(resData?.activeStopSellRanges)) {
+          setActiveStopSellRanges(resData.activeStopSellRanges);
+        }
         if (useBatch) {
           setQueuedRules([]);
-          setSavedSuccess(`Lote com ${queuedRules.length} deltas salvo e enfileirado em 1 chamada ARI para a Channex.io!`);
+          setSavedSuccess(`Lote com ${queuedRules.length} deltas salvo e enfileirado em 1 chamada ARI (Site, WhatsApp e Channex.io)!`);
         } else {
           const fieldSummary = computeEffectiveFields(restrictions, selectedFields).join(", ") || "antecedência";
           setSavedSuccess(
             restrictions.applyAsDefault
-              ? `Padrão global atualizado (${fieldSummary}) e enfileirado para a Channex.io!`
-              : `Delta limpo (${fieldSummary}) aplicado de ${restrictions.dateStart} a ${restrictions.dateEnd} (${PLAN_LABELS[restrictions.planId]})!`
+              ? `Padrão global atualizado (${fieldSummary}) e sincronizado em Site, WhatsApp e Channex.io!`
+              : `Delta limpo (${fieldSummary}) aplicado de ${restrictions.dateStart} a ${restrictions.dateEnd} (${PLAN_LABELS[restrictions.planId]}) em Site, WhatsApp e Channex.io!`
           );
         }
+        onUpdated?.();
         setTimeout(() => {
           loadRecentChannexTasks();
         }, 2800);
@@ -351,6 +377,40 @@ export const RestrictionsTab: React.FC = () => {
       setTimeout(() => setSavedSuccess(null), 4000);
     } finally {
       setIsSaving(false);
+    }
+  };
+
+  const handleQuickUnlockRange = async (range: ActiveStopSellRange) => {
+    setUnlockingRangeId(range.id);
+    setValidationError(null);
+    try {
+      const res = await fetch("/api/wbp/restrictions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          dateStart: range.startDate,
+          dateEnd: range.endDate,
+          planId: range.planId,
+          stopSell: false,
+          fields: ["stop_sell"],
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        if (Array.isArray(data?.activeStopSellRanges)) {
+          setActiveStopSellRanges(data.activeStopSellRanges);
+        }
+        setSavedSuccess(
+          `Bloqueio liberado (${range.label} • ${formatBrDateCompact(range.startDate)} → ${formatBrDateCompact(range.endDate)}) no Site, WhatsApp e Channex.io!`
+        );
+        onUpdated?.();
+        setTimeout(() => loadRecentChannexTasks(), 2500);
+        setTimeout(() => setSavedSuccess(null), 6000);
+      }
+    } catch {
+      setValidationError("Erro ao liberar bloqueio Stop-Sell.");
+    } finally {
+      setUnlockingRangeId(null);
     }
   };
 
@@ -397,6 +457,63 @@ export const RestrictionsTab: React.FC = () => {
           </CardDescription>
         </CardHeader>
         <CardContent className="pt-4 space-y-5">
+          {/* Lista Viva de Bloqueios Stop-Sell Ativos (Unificado: Site Direto + WhatsApp + Channex) */}
+          {activeStopSellRanges.length > 0 && (
+            <div className="rounded-xl border border-rose-200 dark:border-rose-800/70 bg-rose-50/70 dark:bg-rose-950/25 p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-extrabold text-rose-800 dark:text-rose-200">
+                  <Lock className="w-3.5 h-3.5 text-rose-600" aria-hidden="true" />
+                  <span>Bloqueios Stop-Sell Ativos ({activeStopSellRanges.length} período{activeStopSellRanges.length > 1 ? "s" : ""})</span>
+                </div>
+                <span className="text-[11px] font-semibold text-rose-700/80 dark:text-rose-300/80">
+                  Aplicados em Site Direto, WhatsApp/Sofia e Channex
+                </span>
+              </div>
+              <div className="space-y-1.5">
+                {activeStopSellRanges.map((range) => {
+                  const isUnlocking = unlockingRangeId === range.id;
+                  return (
+                    <div
+                      key={range.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white dark:bg-slate-900 border border-rose-200/80 dark:border-rose-800/60 px-3 py-2 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge className="bg-rose-600 text-white text-[10px] font-bold gap-1">
+                          {range.scope === "com_cafe" ? (
+                            <Coffee className="w-3 h-3" aria-hidden="true" />
+                          ) : range.scope === "sem_cafe" ? (
+                            <BedDouble className="w-3 h-3" aria-hidden="true" />
+                          ) : (
+                            <Ban className="w-3 h-3" aria-hidden="true" />
+                          )}
+                          {range.label}
+                        </Badge>
+                        <span className="font-mono font-bold text-[#091E26] dark:text-white">
+                          {formatBrDateCompact(range.startDate)}
+                          {range.startDate !== range.endDate ? ` → ${formatBrDateCompact(range.endDate)}` : ""}
+                        </span>
+                        <span className="text-[11px] text-muted-foreground">
+                          ({range.daysCount} {range.daysCount === 1 ? "dia" : "dias"})
+                        </span>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={isUnlocking}
+                        onClick={() => handleQuickUnlockRange(range)}
+                        className="h-8 px-2.5 text-[11px] font-bold border-emerald-500/60 text-emerald-700 hover:bg-emerald-50 hover:text-emerald-800 dark:text-emerald-300 dark:hover:bg-emerald-950/40 gap-1 rounded-lg"
+                      >
+                        <Unlock className="w-3 h-3" aria-hidden="true" />
+                        {isUnlocking ? "Liberando..." : "Desbloquear"}
+                      </Button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* Date range, Plan selector & optional Rate */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 p-3.5 bg-muted/20 rounded-xl border border-border/60">
             <div>

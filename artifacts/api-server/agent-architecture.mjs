@@ -44,6 +44,7 @@ import { resolveReservationFiscalValue } from './chat-service.mjs';
 import { buildSofiaPowerOutageContext } from './power-outage-service.mjs';
 import { syncBreakfastOrdersForRoomMove } from './room-move-service.mjs';
 import { WbpPricingManager, calculateSebraeRate, STANDARD_SEBRAE_SEASONALITY_FACTORS } from './wbp/pricing.mjs';
+import { evaluateStayPlanStopSell } from './wbp/ari-sync.mjs';
 import {
   generatePackageCode,
   computePackageSummary,
@@ -1963,6 +1964,43 @@ export const consultarDisponibilidadeTool = {
             return { status: 'BLOQUEADO_PELA_REGRA', codigo_regra_bloqueio: 'CAMAS_SOLTEIRO_INDISPONIVEIS', instrucao_para_ia: msgTwinOff, instrucao_resposta_ia: msgTwinOff };
           }
 
+          const itemStopSell = evaluateStayPlanStopSell(db, fIn, fOut);
+          if (itemStopSell.allPlansClosed) {
+            const msgClosed = `Informe com empatia ao cliente que as vendas estão temporariamente fechadas para o período ${fIn} a ${fOut} (Flat ${idx + 1}). Pergunte se há flexibilidade nas datas.`;
+            return {
+              status: 'BLOQUEADO_PELA_REGRA',
+              codigo_regra_bloqueio: 'PERIODO_FECHADO_STOP_SELL',
+              dados: { data_checkin: fIn, data_checkout: fOut, flat_ordem: idx + 1 },
+              instrucao_para_ia: msgClosed,
+              instrucao_resposta_ia: msgClosed,
+            };
+          }
+          const explicitItemCafe = it.incluir_cafe !== undefined ? it.incluir_cafe : args.incluir_cafe;
+          if (explicitItemCafe === true && itemStopSell.comCafeClosed) {
+            const msgBfOff = itemStopSell.semCafeAvailable
+              ? `Informe com transparência ao cliente que para o Flat ${idx + 1} (${fIn} a ${fOut}) o plano Com Café da Manhã está fechado/indisponível nestas datas, mas temos disponibilidade no plano Somente Hospedagem (Sem Café). Pergunte se podemos cotar Sem Café.`
+              : `Informe com empatia que as vendas estão fechadas para o período ${fIn} a ${fOut} (Flat ${idx + 1}).`;
+            return {
+              status: 'BLOQUEADO_PELA_REGRA',
+              codigo_regra_bloqueio: 'PLANO_COM_CAFE_FECHADO_STOP_SELL',
+              dados: { data_checkin: fIn, data_checkout: fOut, plano_bloqueado: 'com_cafe', plano_alternativo_disponivel: itemStopSell.semCafeAvailable ? 'sem_cafe' : null, datas_bloqueadas: itemStopSell.comCafeBlockedDates },
+              instrucao_para_ia: msgBfOff,
+              instrucao_resposta_ia: msgBfOff,
+            };
+          }
+          if (explicitItemCafe === false && itemStopSell.semCafeClosed) {
+            const msgRoOff = itemStopSell.comCafeAvailable
+              ? `Informe com transparência ao cliente que para o Flat ${idx + 1} (${fIn} a ${fOut}) o plano Sem Café está fechado/indisponível nestas datas, mas temos disponibilidade no plano Com Café da Manhã. Pergunte se podemos cotar Com Café.`
+              : `Informe com empatia que as vendas estão fechadas para o período ${fIn} a ${fOut} (Flat ${idx + 1}).`;
+            return {
+              status: 'BLOQUEADO_PELA_REGRA',
+              codigo_regra_bloqueio: 'PLANO_SEM_CAFE_FECHADO_STOP_SELL',
+              dados: { data_checkin: fIn, data_checkout: fOut, plano_bloqueado: 'sem_cafe', plano_alternativo_disponivel: itemStopSell.comCafeAvailable ? 'com_cafe' : null, datas_bloqueadas: itemStopSell.semCafeBlockedDates },
+              instrucao_para_ia: msgRoOff,
+              instrucao_resposta_ia: msgRoOff,
+            };
+          }
+
           const overlappingAllocated = allocatedBatch
             .filter((prev) => fIn < prev.checkout && fOut > prev.checkin)
             .map((prev) => prev.flatNumber);
@@ -2112,6 +2150,56 @@ export const consultarDisponibilidadeTool = {
         }
       }
 
+      const singleStopSell = evaluateStayPlanStopSell(db, checkin, checkout);
+      if (singleStopSell.allPlansClosed) {
+        const msgClosed =
+          `Informe ao cliente com empatia que as vendas estão temporariamente fechadas para o período de ${checkin} a ${checkout}. ` +
+          `Pergunte se ele possui flexibilidade de datas para verificarmos disponibilidade.`;
+        return {
+          status: 'BLOQUEADO_PELA_REGRA',
+          codigo_regra_bloqueio: 'PERIODO_FECHADO_STOP_SELL',
+          dados: { data_checkin: checkin, data_checkout: checkout, unidades_disponiveis: 0 },
+          instrucao_para_ia: msgClosed,
+          instrucao_resposta_ia: msgClosed,
+        };
+      }
+      if (args.incluir_cafe === true && singleStopSell.comCafeClosed) {
+        const msgBfClosed = singleStopSell.semCafeAvailable
+          ? `Informe com transparência ao cliente que o plano *Com Café da Manhã* não está disponível para o período de ${checkin} a ${checkout}, mas temos disponibilidade no plano *Somente Hospedagem (Sem Café)*. Pergunte se ele deseja seguir com a cotação Sem Café.`
+          : `Informe com empatia que o período de ${checkin} a ${checkout} está fechado para reservas no momento.`;
+        return {
+          status: 'BLOQUEADO_PELA_REGRA',
+          codigo_regra_bloqueio: 'PLANO_COM_CAFE_FECHADO_STOP_SELL',
+          dados: {
+            data_checkin: checkin,
+            data_checkout: checkout,
+            plano_bloqueado: 'com_cafe',
+            datas_bloqueadas: singleStopSell.comCafeBlockedDates,
+            plano_alternativo_disponivel: singleStopSell.semCafeAvailable ? 'sem_cafe' : null,
+          },
+          instrucao_para_ia: msgBfClosed,
+          instrucao_resposta_ia: msgBfClosed,
+        };
+      }
+      if (args.incluir_cafe === false && singleStopSell.semCafeClosed) {
+        const msgRoClosed = singleStopSell.comCafeAvailable
+          ? `Informe com transparência ao cliente que o plano *Sem Café* não está disponível para o período de ${checkin} a ${checkout}, mas temos disponibilidade no plano *Com Café da Manhã Incluso*. Pergunte se ele deseja cotar Com Café.`
+          : `Informe com empatia que o período de ${checkin} a ${checkout} está fechado para reservas no momento.`;
+        return {
+          status: 'BLOQUEADO_PELA_REGRA',
+          codigo_regra_bloqueio: 'PLANO_SEM_CAFE_FECHADO_STOP_SELL',
+          dados: {
+            data_checkin: checkin,
+            data_checkout: checkout,
+            plano_bloqueado: 'sem_cafe',
+            datas_bloqueadas: singleStopSell.semCafeBlockedDates,
+            plano_alternativo_disponivel: singleStopSell.comCafeAvailable ? 'com_cafe' : null,
+          },
+          instrucao_para_ia: msgRoClosed,
+          instrucao_resposta_ia: msgRoClosed,
+        };
+      }
+
       const searchSingle = findAvailableFlatsWithRequirements(db, {
         checkin,
         checkout,
@@ -2218,14 +2306,26 @@ export const consultarDisponibilidadeTool = {
             : ` Confirme que temos unidade disponível atendendo ao requisito (${req.reasons.join(', ')}) e que o quarto ficará travado na reserva — NÃO informe o número específico do flat antes do pagamento.`)
         : ` NÃO informe números específicos de flats antes do pagamento.`;
 
-      const faltantesSemDatas = intake.missing.filter((m) => !m.includes('datas'));
+      const onlySemCafeOpen = singleStopSell.comCafeClosed && singleStopSell.semCafeAvailable;
+      const onlyComCafeOpen = singleStopSell.semCafeClosed && singleStopSell.comCafeAvailable;
+      const notaPlanoRestrito = onlySemCafeOpen
+        ? ' ATENÇÃO OBRIGATÓRIA: O plano *Com Café da Manhã* está FECHADO (Stop-Sell) nestas datas; SOMENTE o plano *Somente Hospedagem (Sem Café)* está disponível — NÃO ofereça nem pergunte sobre café da manhã para este período e avise claramente que nestas datas a hospedagem está disponível apenas Sem Café.'
+        : onlyComCafeOpen
+          ? ' ATENÇÃO OBRIGATÓRIA: O plano *Sem Café* está FECHADO (Stop-Sell) nestas datas; SOMENTE o plano *Com Café da Manhã* está disponível — NÃO ofereça Sem Café para este período.'
+          : '';
+
+      const faltantesSemDatas = intake.missing.filter((m) => {
+        if (m.includes('datas')) return false;
+        if ((onlySemCafeOpen || onlyComCafeOpen) && /caf[eé]/i.test(m)) return false;
+        return true;
+      });
       const perguntaFaltantes = faltantesSemDatas.length > 0
         ? ` Pergunte de forma natural APENAS os dados que ainda faltam para calcular o orçamento exato: ${faltantesSemDatas.join(', ')}.`
-        : ` Todos os dados (datas, pessoas, café e cama) já estão completos — chame imediatamente \`calcular_orcamento\` para informar o valor exato!`;
+        : ` Todos os dados já estão completos — chame imediatamente \`calcular_orcamento\`${onlySemCafeOpen ? ' (com incluir_cafe=false)' : onlyComCafeOpen ? ' (com incluir_cafe=true)' : ''} para informar o valor exato!`;
 
       const msg =
         `Confirme com entusiasmo que temos disponibilidade para o período de ${checkin} a ${checkout} (${diarias} diária(s))` +
-        `${intake.hasGuests ? ` para ${hospedes} pessoa(s)` : ''}.${notaReq}${notaTwin}${perguntaFaltantes} (Nunca mencione isenção de taxa de limpeza).`;
+        `${intake.hasGuests ? ` para ${hospedes} pessoa(s)` : ''}.${notaReq}${notaTwin}${notaPlanoRestrito}${perguntaFaltantes} (Nunca mencione isenção de taxa de limpeza).`;
 
       return {
         status: 'SUCESSO_EXECUTADO',
@@ -2236,6 +2336,14 @@ export const consultarDisponibilidadeTool = {
           quantidade_hospedes: hospedes,
           unidades_disponiveis: availableFlats.length,
           total_unidades_livres_periodo: availableAllFlats.length,
+          planos_disponiveis: [
+            ...(singleStopSell.comCafeAvailable ? ['com_cafe'] : []),
+            ...(singleStopSell.semCafeAvailable ? ['sem_cafe'] : []),
+          ],
+          planos_fechados: [
+            ...(singleStopSell.comCafeClosed ? ['com_cafe'] : []),
+            ...(singleStopSell.semCafeClosed ? ['sem_cafe'] : []),
+          ],
           flats_sugeridos: listaFlats,
           atende_requisitos: req.reasons,
           flat_sera_travado: req.shouldLockFlat,
@@ -2624,13 +2732,27 @@ export const calcularOrcamentoTool = {
             const msg = `Explique que o Flat ${idx + 1} excede o limite de ${maxGuestsPerFlat} hóspedes por flat e sugira acrescentar mais 1 flat ao pacote.`;
             return { status: 'BLOQUEADO_PELA_REGRA', codigo_regra_bloqueio: 'CAPACIDADE_POR_FLAT_EXCEDIDA', instrucao_para_ia: msg, instrucao_resposta_ia: msg };
           }
+          const itemQuoteStopSell = evaluateStayPlanStopSell(db, fIn, fOut);
+          if (itemQuoteStopSell.allPlansClosed) {
+            const msgClosedQ = `Informe ao cliente que as vendas estão fechadas para o período ${fIn} a ${fOut} (Flat ${idx + 1}).`;
+            return { status: 'BLOQUEADO_PELA_REGRA', codigo_regra_bloqueio: 'PERIODO_FECHADO_STOP_SELL', instrucao_para_ia: msgClosedQ, instrucao_resposta_ia: msgClosedQ };
+          }
+          const rawUsaCafe = it.incluir_cafe !== undefined ? Boolean(it.incluir_cafe) : (args.incluir_cafe !== undefined ? Boolean(args.incluir_cafe) : !itemQuoteStopSell.comCafeClosed);
+          if (rawUsaCafe && itemQuoteStopSell.comCafeClosed) {
+            const msgBfQ = `Informe ao cliente que o plano *Com Café da Manhã* está fechado (indisponível) no período ${fIn} a ${fOut} (Flat ${idx + 1}), mas o plano *Sem Café* está disponível. Pergunte se podemos cotar Sem Café.`;
+            return { status: 'BLOQUEADO_PELA_REGRA', codigo_regra_bloqueio: 'PLANO_COM_CAFE_FECHADO_STOP_SELL', dados: { flat_ordem: idx + 1, datas_bloqueadas: itemQuoteStopSell.comCafeBlockedDates, plano_alternativo_disponivel: 'sem_cafe' }, instrucao_para_ia: msgBfQ, instrucao_resposta_ia: msgBfQ };
+          }
+          if (!rawUsaCafe && itemQuoteStopSell.semCafeClosed) {
+            const msgRoQ = `Informe ao cliente que o plano *Sem Café* está fechado (indisponível) no período ${fIn} a ${fOut} (Flat ${idx + 1}), mas o plano *Com Café da Manhã* está disponível. Pergunte se podemos cotar Com Café.`;
+            return { status: 'BLOQUEADO_PELA_REGRA', codigo_regra_bloqueio: 'PLANO_SEM_CAFE_FECHADO_STOP_SELL', dados: { flat_ordem: idx + 1, datas_bloqueadas: itemQuoteStopSell.semCafeBlockedDates, plano_alternativo_disponivel: 'com_cafe' }, instrucao_para_ia: msgRoQ, instrucao_resposta_ia: msgRoQ };
+          }
           const qItem = resolveAgentLivePricingQuote(db, fIn, fOut, fPax, it.preferencia_cama || args.preferencia_cama, {
             phone: context.telefone_remetente,
             guestId: context.hospede?.id,
             guestName: context.hospede?.nome,
-            includeBreakfast: it.incluir_cafe !== undefined ? Boolean(it.incluir_cafe) : args.incluir_cafe !== false,
+            includeBreakfast: rawUsaCafe,
           });
-          const usaCafe = it.incluir_cafe !== undefined ? Boolean(it.incluir_cafe) : args.incluir_cafe !== false;
+          const usaCafe = rawUsaCafe;
           const unitPix = usaCafe ? qItem.totalComCafePix : qItem.totalSemCafePix;
           const unitCard = usaCafe ? qItem.totalComCafeCartao : qItem.totalSemCafeCartao;
 
@@ -2712,13 +2834,30 @@ export const calcularOrcamentoTool = {
         };
       }
 
-      if (enforceIntake && !intake.complete) {
+      const quoteStopSell = evaluateStayPlanStopSell(db, checkin, checkout);
+      if (quoteStopSell.allPlansClosed) {
+        const msgClosedSingleQ =
+          `Informe ao cliente com empatia que as vendas estão fechadas para o período de ${checkin} a ${checkout}. Pergunte se há flexibilidade nas datas.`;
+        return {
+          status: 'BLOQUEADO_PELA_REGRA',
+          codigo_regra_bloqueio: 'PERIODO_FECHADO_STOP_SELL',
+          dados: { data_checkin: checkin, data_checkout: checkout },
+          instrucao_para_ia: msgClosedSingleQ,
+          instrucao_resposta_ia: msgClosedSingleQ,
+        };
+      }
+
+      const missingFilteredQuote = intake.missing.filter((m) => {
+        if ((quoteStopSell.comCafeClosed || quoteStopSell.semCafeClosed) && /caf[eé]/i.test(m)) return false;
+        return true;
+      });
+      if (enforceIntake && missingFilteredQuote.length > 0) {
         const msgFalta =
-          `ANTES de informar o orçamento final, pergunte de forma acolhedora e objetiva APENAS os dados que ainda faltam: ${intake.missing.join(', ')}. (NUNCA pergunte se quer "cama Queen inteira" ou "2 solteiro unidas" — sobre cama, pergunte apenas "cama Queen ou 2 camas de solteiro".)`;
+          `ANTES de informar o orçamento final, pergunte de forma acolhedora e objetiva APENAS os dados que ainda faltam: ${missingFilteredQuote.join(', ')}. (NUNCA pergunte se quer "cama Queen inteira" ou "2 solteiro unidas" — sobre cama, pergunte apenas "cama Queen ou 2 camas de solteiro".)`;
         return {
           status: 'BLOQUEADO_PELA_REGRA',
           codigo_regra_bloqueio: 'DADOS_OBRIGATORIOS_FALTANTES',
-          dados: { campos_faltantes: intake.missing },
+          dados: { campos_faltantes: missingFilteredQuote },
           instrucao_para_ia: msgFalta,
           instrucao_resposta_ia: msgFalta,
         };
@@ -2775,17 +2914,82 @@ export const calcularOrcamentoTool = {
         ? `O cliente já está identificado pelo telefone como *${knownIdQuote.fullName}* — NÃO peça o nome completo! Pergunte apenas se deseja gerar a pré-reserva em nome de *${knownIdQuote.fullName}* (ou se será para outra pessoa/empresa).`
         : `Pergunte se deseja seguir para gerar a pré-reserva (pedindo o nome completo do titular ou do solicitante, se for para terceiros).`;
 
+      if (args.incluir_cafe === true && quoteStopSell.comCafeClosed) {
+        const msgBfBlockedQuote =
+          `NÃO informe valores de café da manhã. Explique com transparência ao cliente que o plano *Com Café da Manhã* não está disponível para o período de ${checkin} a ${checkout}, ` +
+          `mas temos disponibilidade imediata no plano *Somente Hospedagem (Sem Café)* por *R$ ${q.totalSemCafePix.toFixed(2)}* no PIX (média de R$ ${mediaDiariaSemCafePix.toFixed(2)}/diária) | Cartão: R$ ${q.totalSemCafeCartao.toFixed(2)} (média de R$ ${mediaDiariaSemCafeCartao.toFixed(2)}/diária).${textoDesconto} ` +
+          `REGRAS: NUNCA mencione taxa de limpeza. Pergunte se podemos seguir com a reserva Sem Café.`;
+        return {
+          status: 'BLOQUEADO_PELA_REGRA',
+          codigo_regra_bloqueio: 'PLANO_COM_CAFE_FECHADO_STOP_SELL',
+          dados: {
+            data_checkin: checkin,
+            data_checkout: checkout,
+            plano_bloqueado: 'com_cafe',
+            datas_bloqueadas: quoteStopSell.comCafeBlockedDates,
+            plano_alternativo_disponivel: 'sem_cafe',
+            opcao_sem_cafe: {
+              media_diaria_pix: mediaDiariaSemCafePix,
+              media_diaria_cartao: mediaDiariaSemCafeCartao,
+              valor_pix: q.totalSemCafePix,
+              valor_cartao: q.totalSemCafeCartao,
+            },
+          },
+          instrucao_para_ia: msgBfBlockedQuote,
+          instrucao_resposta_ia: msgBfBlockedQuote,
+        };
+      }
+      if (args.incluir_cafe === false && quoteStopSell.semCafeClosed) {
+        const msgRoBlockedQuote =
+          `NÃO informe valores Sem Café. Explique com transparência ao cliente que o plano *Sem Café* não está disponível para o período de ${checkin} a ${checkout}, ` +
+          `mas temos disponibilidade imediata no plano *Com Café da Manhã Incluso* por *R$ ${q.totalComCafePix.toFixed(2)}* no PIX (média de R$ ${mediaDiariaComCafePix.toFixed(2)}/diária) | Cartão: R$ ${q.totalComCafeCartao.toFixed(2)} (média de R$ ${mediaDiariaComCafeCartao.toFixed(2)}/diária).${textoDesconto} ` +
+          `REGRAS: NUNCA mencione taxa de limpeza. Pergunte se podemos seguir com a reserva Com Café.`;
+        return {
+          status: 'BLOQUEADO_PELA_REGRA',
+          codigo_regra_bloqueio: 'PLANO_SEM_CAFE_FECHADO_STOP_SELL',
+          dados: {
+            data_checkin: checkin,
+            data_checkout: checkout,
+            plano_bloqueado: 'sem_cafe',
+            datas_bloqueadas: quoteStopSell.semCafeBlockedDates,
+            plano_alternativo_disponivel: 'com_cafe',
+            opcao_com_cafe: {
+              media_diaria_pix: mediaDiariaComCafePix,
+              media_diaria_cartao: mediaDiariaComCafeCartao,
+              valor_pix: q.totalComCafePix,
+              valor_cartao: q.totalComCafeCartao,
+            },
+          },
+          instrucao_para_ia: msgRoBlockedQuote,
+          instrucao_resposta_ia: msgRoBlockedQuote,
+        };
+      }
+
       let msg;
-      if (typeof args.incluir_cafe === 'boolean') {
-        const usaCafe = args.incluir_cafe;
+      const effectiveCafeSelection =
+        typeof args.incluir_cafe === 'boolean'
+          ? args.incluir_cafe
+          : quoteStopSell.comCafeClosed
+            ? false
+            : quoteStopSell.semCafeClosed
+              ? true
+              : null;
+
+      if (typeof effectiveCafeSelection === 'boolean') {
+        const usaCafe = effectiveCafeSelection;
         const pixEscolhido = usaCafe ? q.totalComCafePix : q.totalSemCafePix;
         const cartaoEscolhido = usaCafe ? q.totalComCafeCartao : q.totalSemCafeCartao;
         const mediaPixEscolhida = usaCafe ? mediaDiariaComCafePix : mediaDiariaSemCafePix;
         const mediaCartaoEscolhida = usaCafe ? mediaDiariaComCafeCartao : mediaDiariaSemCafeCartao;
         const planoLabel = usaCafe ? 'Com Café da Manhã Incluso no Flat' : 'Somente Hospedagem (Sem Café)';
+        const notaUnicoPlano = quoteStopSell.comCafeClosed
+          ? ' (Avise com naturalidade que para estas datas apenas o plano Sem Café está disponível — o plano Com Café está fechado.)'
+          : quoteStopSell.semCafeClosed
+            ? ' (Avise com naturalidade que para estas datas apenas o plano Com Café está disponível.)'
+            : '';
         msg =
           `Apresente ao cliente com clareza o orçamento oficial${textoTarifaFixa} para ${diarias} diária(s) (${checkin} a ${checkout}), ${hospedes} pessoa(s), cama ${q.wantsTwin ? '2 de solteiro' : 'Queen'}${textoExtra3}${textoTwin}:\n` +
-          `• *${planoLabel}:* *No PIX (com desconto): R$ ${pixEscolhido.toFixed(2)}* (média de R$ ${mediaPixEscolhida.toFixed(2)}/diária) | *Cartão: R$ ${cartaoEscolhido.toFixed(2)}* (média de R$ ${mediaCartaoEscolhida.toFixed(2)}/diária).${textoDesconto}${notaPagamentoEspecial}\n` +
+          `• *${planoLabel}:* *No PIX (com desconto): R$ ${pixEscolhido.toFixed(2)}* (média de R$ ${mediaPixEscolhida.toFixed(2)}/diária) | *Cartão: R$ ${cartaoEscolhido.toFixed(2)}* (média de R$ ${mediaCartaoEscolhida.toFixed(2)}/diária).${textoDesconto}${notaPagamentoEspecial}${notaUnicoPlano}\n` +
           `REGRAS DE APRESENTAÇÃO OBRIGATÓRIAS: NUNCA especifique, discrimine ou mencione "taxa de limpeza" (nem "taxa única de limpeza", "isento de taxa de limpeza", "sem taxa de limpeza" ou "acréscimo no cartão") — mostre APENAS o Valor Total e a Média por Diária (já com tudo incluso sobre o total), apresentando o Cartão como preço padrão e o PIX como preço com Desconto no PIX. ${instrucaoNomeProximoPasso}`;
       } else {
         msg =
@@ -3041,13 +3245,27 @@ export const gerarLinkReservaTool = {
             const msg = `Explique ao cliente que o Flat ${idx + 1} excede o limite de ${maxGuestsPerFlat} hóspedes por unidade.`;
             return { status: 'BLOQUEADO_PELA_REGRA', codigo_regra_bloqueio: 'CAPACIDADE_POR_FLAT_EXCEDIDA', instrucao_para_ia: msg, instrucao_resposta_ia: msg };
           }
+          const pkgItemStopSell = evaluateStayPlanStopSell(db, fIn, fOut);
+          const fCafe = it.incluir_cafe !== undefined ? Boolean(it.incluir_cafe) : (args.incluir_cafe !== undefined ? Boolean(args.incluir_cafe) : !pkgItemStopSell.comCafeClosed);
+          if (pkgItemStopSell.isPlanClosed(fCafe ? 'com_cafe' : 'sem_cafe')) {
+            const altOpen = fCafe ? pkgItemStopSell.semCafeAvailable : pkgItemStopSell.comCafeAvailable;
+            const msgBlockPkg = altOpen
+              ? `NÃO gere pré-reserva nem PIX para o plano ${fCafe ? 'Com Café' : 'Sem Café'}. Informe ao cliente que no período ${fIn} a ${fOut} (Flat ${idx + 1}) o plano ${fCafe ? 'Com Café da Manhã' : 'Sem Café'} está fechado/indisponível, mas podemos fechar no plano ${fCafe ? 'Sem Café' : 'Com Café'}. Pergunte se deseja prosseguir assim.`
+              : `NÃO gere pré-reserva nem PIX. Informe ao cliente que as vendas estão fechadas para o período ${fIn} a ${fOut} (Flat ${idx + 1}).`;
+            return {
+              status: 'BLOQUEADO_PELA_REGRA',
+              codigo_regra_bloqueio: pkgItemStopSell.allPlansClosed ? 'PERIODO_FECHADO_STOP_SELL' : (fCafe ? 'PLANO_COM_CAFE_FECHADO_STOP_SELL' : 'PLANO_SEM_CAFE_FECHADO_STOP_SELL'),
+              dados: { flat_ordem: idx + 1, data_checkin: fIn, data_checkout: fOut, plano_bloqueado: fCafe ? 'com_cafe' : 'sem_cafe', plano_alternativo_disponivel: altOpen ? (fCafe ? 'sem_cafe' : 'com_cafe') : null },
+              instrucao_para_ia: msgBlockPkg,
+              instrucao_resposta_ia: msgBlockPkg,
+            };
+          }
           const qItem = resolveAgentLivePricingQuote(db, fIn, fOut, fPax, it.preferencia_cama || args.preferencia_cama, {
             phone: senderPhone,
             guestId: context.hospede?.id,
             guestName: solNome || context.hospede?.nome,
-            includeBreakfast: it.incluir_cafe !== undefined ? Boolean(it.incluir_cafe) : args.incluir_cafe !== false,
+            includeBreakfast: fCafe,
           });
-          const fCafe = it.incluir_cafe !== undefined ? Boolean(it.incluir_cafe) : args.incluir_cafe !== false;
           const fTwin = qItem.wantsTwin;
           const unitPix = fCafe ? qItem.totalComCafePix : qItem.totalSemCafePix;
           const itemCleanFee = fCafe ? qItem.taxaLimpezaComCafe : qItem.taxaLimpezaSemCafe;
@@ -3430,7 +3648,29 @@ export const gerarLinkReservaTool = {
       const enforceIntake = Boolean(context.runtime?.enforceReservationAssistantIntake);
       const intake = evaluateReservationIntakeCompleteness(args, { requireBreakfast: true });
       const hospedes = intake.pax;
-      const comCafe = args.incluir_cafe !== false;
+      const singlePreStopSell = evaluateStayPlanStopSell(db, checkin, checkout);
+      const comCafe = args.incluir_cafe !== undefined ? Boolean(args.incluir_cafe) : !singlePreStopSell.comCafeClosed;
+      if (singlePreStopSell.isPlanClosed(comCafe ? 'com_cafe' : 'sem_cafe')) {
+        const altOpen = comCafe ? singlePreStopSell.semCafeAvailable : singlePreStopSell.comCafeAvailable;
+        const msgBlockSinglePre = altOpen
+          ? `BLOQUEIO STOP-SELL: NÃO gere pré-reserva nem PIX no plano ${comCafe ? 'Com Café da Manhã' : 'Sem Café'}. Explique com transparência que esse plano está indisponível de ${checkin} a ${checkout}, mas há disponibilidade no plano *${comCafe ? 'Somente Hospedagem (Sem Café)' : 'Com Café da Manhã'}*. Pergunte se o cliente deseja fechar no plano disponível.`
+          : `BLOQUEIO STOP-SELL: NÃO gere pré-reserva nem PIX. Informe com empatia que as vendas estão fechadas para o período de ${checkin} a ${checkout} e pergunte se há flexibilidade nas datas.`;
+        return {
+          status: 'BLOQUEADO_PELA_REGRA',
+          codigo_regra_bloqueio: singlePreStopSell.allPlansClosed
+            ? 'PERIODO_FECHADO_STOP_SELL'
+            : (comCafe ? 'PLANO_COM_CAFE_FECHADO_STOP_SELL' : 'PLANO_SEM_CAFE_FECHADO_STOP_SELL'),
+          dados: {
+            data_checkin: checkin,
+            data_checkout: checkout,
+            plano_bloqueado: comCafe ? 'com_cafe' : 'sem_cafe',
+            datas_bloqueadas: comCafe ? singlePreStopSell.comCafeBlockedDates : singlePreStopSell.semCafeBlockedDates,
+            plano_alternativo_disponivel: altOpen ? (comCafe ? 'sem_cafe' : 'com_cafe') : null,
+          },
+          instrucao_para_ia: msgBlockSinglePre,
+          instrucao_resposta_ia: msgBlockSinglePre,
+        };
+      }
       const paraTerceiro = Boolean(args.reserva_para_terceiro);
       const rawNomeHospede = paraTerceiro
         ? String(args.nome_hospede || '').trim()

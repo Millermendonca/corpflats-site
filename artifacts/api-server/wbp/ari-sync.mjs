@@ -397,6 +397,186 @@ export function resolveRestrictions(db, dateStr, planId = "sem_cafe") {
 }
 
 /**
+ * Evaluates Stop-Sell restrictions across all stay nights [checkinDate, checkoutDate)
+ * for both commercial plans ("sem_cafe" and "com_cafe").
+ * Shared canonical source of truth for Site Direto, WhatsApp AI (Sofia), Bot Actions, and Channex.
+ *
+ * @param {object} db
+ * @param {string} checkinDate - YYYY-MM-DD
+ * @param {string} checkoutDate - YYYY-MM-DD
+ * @returns {{
+ *   nights: string[],
+ *   semCafeClosed: boolean,
+ *   comCafeClosed: boolean,
+ *   allPlansClosed: boolean,
+ *   semCafeAvailable: boolean,
+ *   comCafeAvailable: boolean,
+ *   semCafeBlockedDates: string[],
+ *   comCafeBlockedDates: string[],
+ *   roomOnlyClosed: boolean,
+ *   withBreakfastClosed: boolean,
+ *   roomOnlyAvailable: boolean,
+ *   withBreakfastAvailable: boolean,
+ *   isPlanClosed: (ratePlan: string) => boolean
+ * }}
+ */
+export function evaluateStayPlanStopSell(db, checkinDate, checkoutDate) {
+  const inStr = String(checkinDate || "").trim().slice(0, 10);
+  const outStr = String(checkoutDate || "").trim().slice(0, 10);
+  const nights = [];
+
+  if (/^\d{4}-\d{2}-\d{2}$/.test(inStr) && /^\d{4}-\d{2}-\d{2}$/.test(outStr)) {
+    const start = new Date(`${inStr}T12:00:00Z`);
+    const end = new Date(`${outStr}T12:00:00Z`);
+    if (!isNaN(start.getTime()) && !isNaN(end.getTime()) && start < end) {
+      const cur = new Date(start);
+      while (cur < end && nights.length < 366) {
+        nights.push(cur.toISOString().slice(0, 10));
+        cur.setUTCDate(cur.getUTCDate() + 1);
+      }
+    } else {
+      nights.push(inStr);
+    }
+  } else if (/^\d{4}-\d{2}-\d{2}$/.test(inStr)) {
+    nights.push(inStr);
+  }
+
+  const semCafeBlockedDates = [];
+  const comCafeBlockedDates = [];
+
+  for (const night of nights) {
+    const semR = resolveRestrictions(db, night, "sem_cafe");
+    const comR = resolveRestrictions(db, night, "com_cafe");
+    if (Boolean(semR.close)) semCafeBlockedDates.push(night);
+    if (Boolean(comR.close)) comCafeBlockedDates.push(night);
+  }
+
+  const semCafeClosed = semCafeBlockedDates.length > 0;
+  const comCafeClosed = comCafeBlockedDates.length > 0;
+  const allPlansClosed = semCafeClosed && comCafeClosed;
+
+  return {
+    nights,
+    semCafeClosed,
+    comCafeClosed,
+    allPlansClosed,
+    semCafeAvailable: !semCafeClosed,
+    comCafeAvailable: !comCafeClosed,
+    semCafeBlockedDates,
+    comCafeBlockedDates,
+    roomOnlyClosed: semCafeClosed,
+    withBreakfastClosed: comCafeClosed,
+    roomOnlyAvailable: !semCafeClosed,
+    withBreakfastAvailable: !comCafeClosed,
+    isPlanClosed(ratePlan) {
+      const p = String(ratePlan || "").toLowerCase().trim();
+      const isCom = p === "with_breakfast" || p === "com_cafe" || p === "breakfast";
+      return isCom ? comCafeClosed : semCafeClosed;
+    }
+  };
+}
+
+/**
+ * Summarizes contiguous active Stop-Sell date ranges from db.wbpRestrictions
+ * for visual display and 1-click unblock in /tarifas.
+ *
+ * @param {object} db
+ * @param {{ fromDate?: string|null, toDate?: string|null }} [options]
+ * @returns {Array<{
+ *   id: string,
+ *   startDate: string,
+ *   endDate: string,
+ *   daysCount: number,
+ *   scope: "all"|"com_cafe"|"sem_cafe",
+ *   planId: "all"|"com_cafe"|"sem_cafe",
+ *   label: string,
+ *   dates: string[]
+ * }>}
+ */
+export function summarizeActiveStopSellRanges(db, options = {}) {
+  const state = getWbpRestrictionsState(db);
+  const overrides = state?.overrides || {};
+  const fromDate = options.fromDate ? String(options.fromDate).slice(0, 10) : null;
+  const toDate = options.toDate ? String(options.toDate).slice(0, 10) : null;
+
+  const candidateDates = new Set();
+  for (const rawKey of Object.keys(overrides)) {
+    const m = String(rawKey).match(/^(\d{4}-\d{2}-\d{2})(?:$|_)/);
+    if (!m) continue;
+    const dStr = m[1];
+    if (fromDate && dStr < fromDate) continue;
+    if (toDate && dStr > toDate) continue;
+    candidateDates.add(dStr);
+  }
+
+  const sortedDates = Array.from(candidateDates).sort();
+  const dailyStates = [];
+
+  for (const dStr of sortedDates) {
+    const semClosed = Boolean(resolveRestrictions(db, dStr, "sem_cafe").close);
+    const comClosed = Boolean(resolveRestrictions(db, dStr, "com_cafe").close);
+    if (!semClosed && !comClosed) continue;
+    const scope = semClosed && comClosed ? "all" : comClosed ? "com_cafe" : "sem_cafe";
+    dailyStates.push({ date: dStr, scope });
+  }
+
+  if (dailyStates.length === 0) return [];
+
+  const labelForScope = (scope) =>
+    scope === "all"
+      ? "Ambos os Planos (Sem + Com Café)"
+      : scope === "com_cafe"
+        ? "Apenas Com Café"
+        : "Apenas Sem Café";
+
+  const ranges = [];
+  let current = {
+    startDate: dailyStates[0].date,
+    endDate: dailyStates[0].date,
+    scope: dailyStates[0].scope,
+    dates: [dailyStates[0].date]
+  };
+
+  for (let i = 1; i < dailyStates.length; i++) {
+    const next = dailyStates[i];
+    if (next.scope === current.scope && isNextDay(current.endDate, next.date)) {
+      current.endDate = next.date;
+      current.dates.push(next.date);
+    } else {
+      ranges.push({
+        id: `${current.scope}_${current.startDate}_${current.endDate}`,
+        startDate: current.startDate,
+        endDate: current.endDate,
+        daysCount: current.dates.length,
+        scope: current.scope,
+        planId: current.scope,
+        label: labelForScope(current.scope),
+        dates: current.dates
+      });
+      current = {
+        startDate: next.date,
+        endDate: next.date,
+        scope: next.scope,
+        dates: [next.date]
+      };
+    }
+  }
+
+  ranges.push({
+    id: `${current.scope}_${current.startDate}_${current.endDate}`,
+    startDate: current.startDate,
+    endDate: current.endDate,
+    daysCount: current.dates.length,
+    scope: current.scope,
+    planId: current.scope,
+    label: labelForScope(current.scope),
+    dates: current.dates
+  });
+
+  return ranges;
+}
+
+/**
  * Builds Channex POST /api/v1/availability `values` array with contiguous date-range compression.
  * Supports either a single [startDate..endDate] span or multiple disjoint `options.availabilityRanges`.
  * Never includes null fields.
@@ -441,26 +621,27 @@ export function buildChannexAvailabilityValues(startDate, endDate, db, options =
 
   const isNightGloballyClosed = (night) => {
     const ovAll = overrides[night];
+    let allFlag;
     if (ovAll && typeof ovAll === "object") {
       if (ovAll.stopSell !== undefined) {
-        return Boolean(ovAll.stopSell);
-      }
-      if (ovAll.close !== undefined) {
-        if (ovAll.close === 1 || ovAll.close === "1") return true;
-        if ((strictBoolClose || ovAll.planId === "all") && ovAll.close === true) return true;
-        if (ovAll.close === 0 || ovAll.close === "0" || ovAll.close === false) return false;
+        allFlag = Boolean(ovAll.stopSell);
+      } else if (ovAll.close !== undefined) {
+        if (ovAll.close === 1 || ovAll.close === "1") allFlag = true;
+        else if ((strictBoolClose || ovAll.planId === "all") && ovAll.close === true) allFlag = true;
+        else if (ovAll.close === 0 || ovAll.close === "0" || ovAll.close === false) allFlag = false;
       }
     }
     const ovSem = overrides[`${night}_sem_cafe`];
     const ovCom = overrides[`${night}_com_cafe`];
     const semHasFlag = ovSem && (ovSem.stopSell !== undefined || ovSem.close !== undefined);
     const comHasFlag = ovCom && (ovCom.stopSell !== undefined || ovCom.close !== undefined);
+    const fallbackFlag = allFlag !== undefined ? allFlag : defaultStopSell;
     const semClosed = semHasFlag
       ? Boolean(ovSem.stopSell ?? (Number(ovSem.close) === 1 || ovSem.close === true))
-      : defaultStopSell;
+      : fallbackFlag;
     const comClosed = comHasFlag
       ? Boolean(ovCom.stopSell ?? (Number(ovCom.close) === 1 || ovCom.close === true))
-      : defaultStopSell;
+      : fallbackFlag;
     return semClosed && comClosed;
   };
 

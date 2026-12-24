@@ -16,10 +16,11 @@ import {
   Layers, Heart, ExternalLink, BedDouble, Clock, Award, Eraser, RefreshCw,
   Calendar as CalendarIcon, Sliders, ChevronLeft, ChevronRight, ChevronDown, ChevronUp,
   TrendingUp, Trash2, Calculator, Send, CheckCircle2, ShieldCheck, Percent, Globe,
-  LayoutGrid, List, Pencil
+  LayoutGrid, List, Pencil, Lock, Unlock, Ban
 } from "lucide-react"
 import { useToast } from "@/hooks/use-toast"
 import { UnpublishedAlertBanner } from "@/components/pricing/UnpublishedAlertBanner"
+import { AvailabilityBlocksPanel } from "@/components/pricing/AvailabilityBlocksPanel"
 import { SebraePricingTab } from "@/components/pricing/SebraePricingTab"
 import { CostsTab } from "@/components/pricing/CostsTab"
 import { SeasonalityTab } from "@/components/pricing/SeasonalityTab"
@@ -178,11 +179,18 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
     override: any;
     hasComCafeOverride?: boolean;
     comCafeOverride?: number | null;
+    stopSellSemCafe?: boolean;
+    stopSellComCafe?: boolean;
+    roomBlocksCount?: number;
+    roomBlockFlatNumbers?: string[];
   } | null>(null)
   const [singleSemCafeInput, setSingleSemCafeInput] = useState<string>("")
   const [singleComCafeInput, setSingleComCafeInput] = useState<string>("")
   const [singleReasonInput, setSingleReasonInput] = useState<string>("")
   const [singleApplyAllChannels, setSingleApplyAllChannels] = useState<boolean>(true)
+  const [singleStopSellSemCafe, setSingleStopSellSemCafe] = useState<boolean>(false)
+  const [singleStopSellComCafe, setSingleStopSellComCafe] = useState<boolean>(false)
+  const [singleStopSellSaving, setSingleStopSellSaving] = useState<boolean>(false)
 
   // Barra Inline de Ação em Lote por Período (Tab 1 — POST /api/tariffs/overrides/batch)
   const getMonthBounds = (monthStr: string) => {
@@ -1124,11 +1132,17 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
       override: day.override,
       hasComCafeOverride: Boolean(day.hasComCafeOverride),
       comCafeOverride: day.comCafeOverride ?? null,
+      stopSellSemCafe: Boolean(day.stopSellSemCafe),
+      stopSellComCafe: Boolean(day.stopSellComCafe),
+      roomBlocksCount: Number(day.roomBlocksCount || 0),
+      roomBlockFlatNumbers: Array.isArray(day.roomBlockFlatNumbers) ? day.roomBlockFlatNumbers : [],
     })
     setSingleSemCafeInput(String(Math.round(flatSemPix * 100) / 100))
     setSingleComCafeInput(String(Math.round(fallbackComPix * 100) / 100))
     setSingleReasonInput(day.override?.reason || "")
     setSingleApplyAllChannels(!flat)
+    setSingleStopSellSemCafe(Boolean(day.stopSellSemCafe))
+    setSingleStopSellComCafe(Boolean(day.stopSellComCafe))
   }
 
   // Salvamento Seguro de Override Individual (#INS-128: atômico, respeita canal em ambos os planos e preserva Com Café)
@@ -1152,6 +1166,75 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
     const semChanged = Math.abs(parsedSem - targetCell.semCafePixBase) >= 0.01
     const comChanged = isGlobalCell && Math.abs(parsedCom - targetCell.comCafePixBase) >= 0.01
     const reasonText = singleReasonInput.trim()
+    const reasonChanged = reasonText !== String(targetCell.override?.reason || "").trim()
+    const semStopChanged = isGlobalCell && singleStopSellSemCafe !== Boolean(targetCell.stopSellSemCafe)
+    const comStopChanged = isGlobalCell && singleStopSellComCafe !== Boolean(targetCell.stopSellComCafe)
+    const stopSellChanged = semStopChanged || comStopChanged
+
+    // Se houve alteração de Stop-Sell (abertura/fechamento de vendas), persiste via /api/wbp/restrictions (Site + WhatsApp + Channex)
+    if (stopSellChanged) {
+      try {
+        setSingleStopSellSaving(true)
+        const rules: Array<Record<string, any>> = []
+        if (semStopChanged && comStopChanged && singleStopSellSemCafe === singleStopSellComCafe) {
+          rules.push({
+            dateStart: targetCell.date,
+            dateEnd: targetCell.date,
+            planId: "all",
+            stopSell: singleStopSellSemCafe,
+            fields: ["stop_sell"],
+          })
+        } else {
+          if (semStopChanged) {
+            rules.push({
+              dateStart: targetCell.date,
+              dateEnd: targetCell.date,
+              planId: "sem_cafe",
+              stopSell: singleStopSellSemCafe,
+              fields: ["stop_sell"],
+            })
+          }
+          if (comStopChanged) {
+            rules.push({
+              dateStart: targetCell.date,
+              dateEnd: targetCell.date,
+              planId: "com_cafe",
+              stopSell: singleStopSellComCafe,
+              fields: ["stop_sell"],
+            })
+          }
+        }
+        const payload = rules.length === 1 ? rules[0] : { rules }
+        const res = await fetch("/api/wbp/restrictions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        })
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}))
+          throw new Error(errData?.error || "Falha ao atualizar bloqueio de vendas (Stop-Sell).")
+        }
+        // Se APENAS o Stop-Sell mudou (sem alterar tarifa nem motivo), não grava override de preço fixo!
+        if (!semChanged && !comChanged && !reasonChanged) {
+          setEditingCell(null)
+          toast({
+            title: "Disponibilidade do dia atualizada",
+            description: `${formatBrDayLabel(targetCell.date)} — Sem Café: ${singleStopSellSemCafe ? "Fechado" : "Aberto"} · Com Café: ${singleStopSellComCafe ? "Fechado" : "Aberto"} (Site, WhatsApp e Channex).`,
+          })
+          await loadCalendarData({ silent: true })
+          return
+        }
+      } catch (err: any) {
+        toast({
+          title: "Erro ao atualizar bloqueio de vendas",
+          description: err?.message || "Não foi possível salvar o Stop-Sell deste dia.",
+          variant: "destructive",
+        })
+        return
+      } finally {
+        setSingleStopSellSaving(false)
+      }
+    }
 
     // Se ambos mudaram OU se apenas motivo/canal mudaram em célula global, envia 1 única chamada atômica (1 toast, 1 ARI sync)
     if (isGlobalCell && ((semChanged && comChanged) || (!semChanged && !comChanged))) {
@@ -2785,6 +2868,15 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
               </div>
             )}
 
+            {/* Painel Visual de Disponibilidade & Bloqueios Ativos (Stop-Sell unificado + Bloqueios PMS) */}
+            <AvailabilityBlocksPanel
+              selectedMonth={selectedMonth}
+              activeStopSellRanges={calendarData?.activeStopSellRanges || []}
+              activeRoomBlocks={calendarData?.activeRoomBlocks || []}
+              daysInMonth={calendarData?.days || []}
+              onUpdated={() => loadCalendarData({ silent: true })}
+            />
+
             {/* Legenda Clara + Dica de 1 Toque */}
             <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-slate-600 dark:text-slate-400">
               <div className="flex flex-wrap items-center gap-3">
@@ -2796,13 +2888,17 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                   <span className="w-2.5 h-2.5 rounded-sm bg-amber-200 border border-amber-500" />
                   Custom (Editado)
                 </span>
+                <span className="inline-flex items-center gap-1.5 font-bold text-rose-700 dark:text-rose-300">
+                  <Ban className="w-3 h-3 text-rose-600" aria-hidden="true" />
+                  Stop-Sell (Fechado)
+                </span>
                 <span className="inline-flex items-center gap-1.5">
                   <span className="w-2.5 h-2.5 rounded-full bg-emerald-500" />
                   Livres/19
                 </span>
               </div>
               <span className="text-[11px] font-semibold text-[#0F3D4C] dark:text-[#E5C98B]">
-                👆 Toque em qualquer dia para editar
+                👆 Toque em qualquer dia para editar tarifa ou abrir/fechar planos
               </span>
             </div>
 
@@ -2838,13 +2934,18 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                       const isToday = d.date === todayYmd
                       const isCellSyncing = syncingDates.includes(d.date)
                       const isCustom = Boolean(d.hasOverride || d.hasComCafeOverride)
+                      const stopSellSem = Boolean(d.stopSellSemCafe)
+                      const stopSellCom = Boolean(d.stopSellComCafe)
+                      const stopSellAll = Boolean(d.stopSellAll || (stopSellSem && stopSellCom))
+                      const hasPartialStopSell = !stopSellAll && (stopSellSem || stopSellCom)
+                      const roomBlocksCount = Number(d.roomBlocksCount || 0)
                       const p = resolveDayChannelPricing(d)
                       const freeTotal = typeof d.freeTotal === "number" ? d.freeTotal : null
                       const totalUnits = Number(d.totalUnits || 19)
                       const availTone =
                         freeTotal === null
                           ? "bg-slate-200 text-slate-600"
-                          : freeTotal === 0
+                          : freeTotal === 0 || stopSellAll
                             ? "bg-rose-100 text-rose-700 dark:bg-rose-950/70 dark:text-rose-300"
                             : freeTotal <= 4
                               ? "bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300"
@@ -2854,35 +2955,55 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                       let primaryTag = "S/C"
                       let secondaryMobile = `☕${Math.round(p.pixCom1)}`
                       let secondaryDesktop = `☕ R$ ${Math.round(p.pixCom1)}`
+                      let primaryClosed = stopSellSem
+                      let secondaryClosed = stopSellCom
                       if (selectedChannel === "booking") {
                         primaryPrice = Math.round(p.b1Gen15)
                         primaryTag = "Gen"
                         secondaryMobile = `Ch ${Math.round(p.b1Rack)}`
                         secondaryDesktop = `Cheio ${Math.round(p.b1Rack)}`
+                        primaryClosed = stopSellSem
+                        secondaryClosed = stopSellSem
                       } else if (selectedChannel === "booking_com_cafe") {
                         primaryPrice = Math.round(p.b2Com1)
                         primaryTag = "1H"
                         secondaryMobile = `2H ${Math.round(p.b2Com2)}`
                         secondaryDesktop = `2H ${Math.round(p.b2Com2)}`
+                        primaryClosed = stopSellCom
+                        secondaryClosed = stopSellCom
                       } else if (selectedChannel === "airbnb") {
                         primaryPrice = Math.round(p.airSem)
                         primaryTag = "S/C"
                         secondaryMobile = `☕${Math.round(p.airCom1)}`
                         secondaryDesktop = `☕ ${Math.round(p.airCom1)}`
+                        primaryClosed = stopSellSem
+                        secondaryClosed = stopSellCom
                       }
+
+                      const stopSellAriaSuffix = stopSellAll
+                        ? ", todos os planos fechados por Stop-Sell"
+                        : stopSellCom
+                          ? ", plano Com Café fechado por Stop-Sell"
+                          : stopSellSem
+                            ? ", plano Sem Café fechado por Stop-Sell"
+                            : ""
 
                       return (
                         <button
                           key={d.date}
                           type="button"
                           onClick={() => handleOpenCellEditor(d, null)}
-                          aria-label={`Editar tarifas de ${formatBrDayLabel(d.date)}: Sem Café R$ ${Math.round(p.pixSem)}, Com Café R$ ${Math.round(p.pixCom1)}`}
-                          className={`group relative min-w-0 overflow-hidden text-left p-1 sm:p-2.5 min-h-[74px] sm:min-h-[108px] flex flex-col justify-between transition-all cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#0F3D4C] ${
-                            isCustom
-                              ? "bg-amber-50/90 dark:bg-amber-950/35 hover:bg-amber-100/80"
-                              : d.isWeekend
-                                ? "bg-[#0F3D4C]/[0.04] dark:bg-[#091E26]/40 hover:bg-[#0F3D4C]/[0.10]"
-                                : "bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/60"
+                          aria-label={`Editar tarifas e bloqueios de ${formatBrDayLabel(d.date)}: Sem Café R$ ${Math.round(p.pixSem)}, Com Café R$ ${Math.round(p.pixCom1)}${stopSellAriaSuffix}`}
+                          className={`group relative min-w-0 overflow-hidden text-left p-1 sm:p-2.5 min-h-[78px] sm:min-h-[112px] flex flex-col justify-between transition-all cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#0F3D4C] ${
+                            stopSellAll
+                              ? "bg-rose-50/90 dark:bg-rose-950/35 hover:bg-rose-100/80"
+                              : isCustom
+                                ? "bg-amber-50/90 dark:bg-amber-950/35 hover:bg-amber-100/80"
+                                : hasPartialStopSell
+                                  ? "bg-rose-50/35 dark:bg-rose-950/15 hover:bg-rose-50/70"
+                                  : d.isWeekend
+                                    ? "bg-[#0F3D4C]/[0.04] dark:bg-[#091E26]/40 hover:bg-[#0F3D4C]/[0.10]"
+                                    : "bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/60"
                           } ${isToday ? "ring-2 ring-inset ring-[#C5A059] z-10" : ""}`}
                         >
                           {isCellSyncing && (
@@ -2897,15 +3018,17 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                             <span className={`text-[11px] sm:text-sm font-black leading-none ${
                               isToday
                                 ? "bg-[#0F3D4C] text-[#E5C98B] px-1 sm:px-1.5 py-0.5 rounded-md"
-                                : d.isWeekend
-                                  ? "text-[#0F3D4C] dark:text-[#E5C98B]"
-                                  : "text-slate-700 dark:text-slate-200"
+                                : stopSellAll
+                                  ? "text-rose-800 dark:text-rose-200"
+                                  : d.isWeekend
+                                    ? "text-[#0F3D4C] dark:text-[#E5C98B]"
+                                    : "text-slate-700 dark:text-slate-200"
                             }`}>
                               {d.day}
                             </span>
                             {freeTotal !== null && (
                               <span
-                                title={`${freeTotal} de ${totalUnits} flats livres`}
+                                title={`${freeTotal} de ${totalUnits} flats livres${roomBlocksCount > 0 ? ` (${roomBlocksCount} bloqueado(s) no PMS)` : ""}`}
                                 className={`text-[8.5px] sm:text-[10px] font-extrabold font-mono px-1 sm:px-1.5 py-0.5 rounded-md leading-none shrink-0 ${availTone}`}
                               >
                                 <span className="sm:hidden">{freeTotal}</span>
@@ -2915,24 +3038,50 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                           </div>
 
                           {/* Preço Principal + Secundário */}
-                          <div className="mt-1 sm:mt-2 space-y-0.5 w-full min-w-0">
+                          <div className="mt-1 sm:mt-1.5 space-y-0.5 w-full min-w-0">
                             <div className="flex items-baseline gap-1 flex-wrap min-w-0">
-                              <span className="text-[10.5px] sm:text-sm font-black font-mono text-[#091E26] dark:text-white leading-none">
+                              <span className={`text-[10.5px] sm:text-sm font-black font-mono leading-none ${
+                                primaryClosed
+                                  ? "line-through text-rose-700/70 dark:text-rose-300/70"
+                                  : "text-[#091E26] dark:text-white"
+                              }`}>
                                 <span className="hidden sm:inline">R$ </span>{primaryPrice}
                               </span>
                               <span className="hidden sm:inline text-[9px] font-bold text-slate-400 uppercase">
                                 {primaryTag}
                               </span>
                             </div>
-                            <div className="text-[8.5px] sm:text-[10.5px] font-mono font-semibold text-[#0F3D4C] dark:text-[#E5C98B] truncate leading-tight">
+                            <div className={`text-[8.5px] sm:text-[10.5px] font-mono font-semibold truncate leading-tight ${
+                              secondaryClosed
+                                ? "line-through text-rose-700/80 dark:text-rose-300/80"
+                                : "text-[#0F3D4C] dark:text-[#E5C98B]"
+                            }`}>
                               <span className="sm:hidden">{secondaryMobile}</span>
                               <span className="hidden sm:inline">{secondaryDesktop}</span>
                             </div>
                           </div>
 
-                          {/* Rodapé sutil: badge Custom */}
-                          <div className="flex items-center justify-between w-full min-w-0 mt-0.5 min-h-[11px]">
-                            {isCustom ? (
+                          {/* Rodapé: Stop-Sell + badge Custom */}
+                          <div className="flex items-center justify-between gap-1 w-full min-w-0 mt-0.5 min-h-[13px]">
+                            {stopSellAll ? (
+                              <span
+                                title="Stop-Sell ativo em todos os planos (Site, WhatsApp e Channex)"
+                                className="inline-flex items-center gap-0.5 px-1 py-0.5 rounded bg-rose-600 text-white text-[7.5px] sm:text-[9px] font-extrabold uppercase tracking-tight leading-none truncate"
+                              >
+                                <Ban className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                                <span className="sm:hidden">Off</span>
+                                <span className="hidden sm:inline">Fechado</span>
+                              </span>
+                            ) : hasPartialStopSell ? (
+                              <span
+                                title={stopSellCom ? "Plano Com Café fechado por Stop-Sell" : "Plano Sem Café fechado por Stop-Sell"}
+                                className="inline-flex items-center gap-0.5 px-1 py-0.5 rounded bg-rose-100 dark:bg-rose-950/70 border border-rose-300 dark:border-rose-700 text-rose-800 dark:text-rose-200 text-[7.5px] sm:text-[9px] font-extrabold leading-none truncate"
+                              >
+                                <Lock className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                                <span className="sm:hidden">{stopSellCom ? "☕Off" : "S/C"}</span>
+                                <span className="hidden sm:inline">{stopSellCom ? "☕ Fechado" : "S/C Fechado"}</span>
+                              </span>
+                            ) : isCustom ? (
                               <span className="text-[7.5px] sm:text-[9.5px] font-extrabold text-amber-800 dark:text-amber-300 uppercase tracking-tight truncate">
                                 <span className="sm:hidden">★</span>
                                 <span className="hidden sm:inline">{d.hasOverride && d.hasComCafeOverride ? "Custom 2x" : d.hasComCafeOverride ? "Custom ☕" : "Custom"}</span>
@@ -2940,6 +3089,14 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                             ) : (
                               <span className="text-[8.5px] text-slate-400 opacity-0 group-hover:opacity-100 transition-opacity hidden sm:inline">
                                 Editar
+                              </span>
+                            )}
+                            {isCustom && (stopSellAll || hasPartialStopSell) && (
+                              <span
+                                title="Tarifa customizada neste dia"
+                                className="text-[8px] font-extrabold text-amber-700 dark:text-amber-300 shrink-0"
+                              >
+                                ★
                               </span>
                             )}
                           </div>
@@ -2955,6 +3112,10 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                 {(calendarData?.days || []).map((d: any) => {
                   const isToday = d.date === todayYmd
                   const isCustom = Boolean(d.hasOverride || d.hasComCafeOverride)
+                  const stopSellSem = Boolean(d.stopSellSemCafe)
+                  const stopSellCom = Boolean(d.stopSellComCafe)
+                  const stopSellAll = Boolean(d.stopSellAll || (stopSellSem && stopSellCom))
+                  const roomBlocksCount = Number(d.roomBlocksCount || 0)
                   const p = resolveDayChannelPricing(d)
                   const dayShort = ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"][d.dayOfWeek]
                   const freeTotal = typeof d.freeTotal === "number" ? d.freeTotal : null
@@ -2963,9 +3124,11 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                     <div
                       key={d.date}
                       className={`rounded-2xl border p-3 sm:p-3.5 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
-                        isCustom
-                          ? "bg-amber-50/80 dark:bg-amber-950/25 border-amber-300 dark:border-amber-800/60"
-                          : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800"
+                        stopSellAll
+                          ? "bg-rose-50/80 dark:bg-rose-950/25 border-rose-300 dark:border-rose-800/60"
+                          : isCustom
+                            ? "bg-amber-50/80 dark:bg-amber-950/25 border-amber-300 dark:border-amber-800/60"
+                            : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800"
                       } ${isToday ? "ring-2 ring-[#C5A059]" : ""}`}
                     >
                       <div className="flex items-center justify-between sm:justify-start gap-3">
@@ -2973,9 +3136,11 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                           <div className={`w-11 h-11 rounded-xl flex flex-col items-center justify-center font-black shrink-0 ${
                             isToday
                               ? "bg-[#091E26] text-[#E5C98B] border border-[#C5A059]"
-                              : d.isWeekend
-                                ? "bg-[#0F3D4C] text-white"
-                                : "bg-slate-100 dark:bg-slate-800 text-[#091E26] dark:text-white"
+                              : stopSellAll
+                                ? "bg-rose-600 text-white"
+                                : d.isWeekend
+                                  ? "bg-[#0F3D4C] text-white"
+                                  : "bg-slate-100 dark:bg-slate-800 text-[#091E26] dark:text-white"
                           }`}>
                             <span className="text-[10px] uppercase leading-none opacity-80">{dayShort}</span>
                             <span className="text-base font-mono leading-tight">{String(d.day).padStart(2, "0")}</span>
@@ -2987,14 +3152,40 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                               </span>
                               {isToday && <Badge className="bg-[#C5A059] text-[#091E26] text-[9px] py-0 px-1.5 font-extrabold">Hoje</Badge>}
                               {isCustom && <Badge className="bg-amber-500 text-white text-[9px] py-0 px-1.5 font-bold">Custom</Badge>}
+                              {stopSellAll ? (
+                                <Badge className="bg-rose-600 text-white text-[9px] py-0 px-1.5 font-extrabold gap-1">
+                                  <Ban className="w-2.5 h-2.5" aria-hidden="true" />
+                                  Tudo Fechado
+                                </Badge>
+                              ) : (
+                                <>
+                                  {stopSellCom && (
+                                    <Badge className="bg-rose-100 text-rose-800 border border-rose-300 dark:bg-rose-950/70 dark:text-rose-200 text-[9px] py-0 px-1.5 font-bold gap-1">
+                                      <Lock className="w-2.5 h-2.5" aria-hidden="true" />
+                                      ☕ Fechado
+                                    </Badge>
+                                  )}
+                                  {stopSellSem && (
+                                    <Badge className="bg-rose-100 text-rose-800 border border-rose-300 dark:bg-rose-950/70 dark:text-rose-200 text-[9px] py-0 px-1.5 font-bold gap-1">
+                                      <Lock className="w-2.5 h-2.5" aria-hidden="true" />
+                                      S/C Fechado
+                                    </Badge>
+                                  )}
+                                </>
+                              )}
                             </div>
-                            <div className="text-[11px] text-slate-500 mt-0.5">
+                            <div className="text-[11px] text-slate-500 mt-0.5 flex flex-wrap items-center gap-1.5">
                               {freeTotal !== null ? (
                                 <span className={freeTotal <= 4 ? "font-bold text-amber-700 dark:text-amber-400" : "font-semibold text-emerald-700 dark:text-emerald-400"}>
                                   {freeTotal}/{totalUnits} livres{typeof d.freeTwin === "number" ? ` (${d.freeTwin} Twin)` : ""}
                                 </span>
                               ) : (
                                 <span>{d.isWeekend ? "Fim de Semana" : "Dia de Semana"}</span>
+                              )}
+                              {roomBlocksCount > 0 && (
+                                <span className="text-[10px] font-bold text-amber-700 dark:text-amber-300">
+                                  · {roomBlocksCount} bloqueio(s) PMS
+                                </span>
                               )}
                             </div>
                           </div>
@@ -3016,25 +3207,29 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                         <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 px-2.5 py-1.5 border border-slate-200/70 dark:border-slate-700/60">
                           <span className="text-[10px] font-bold text-slate-500 block">🌐 Base PIX</span>
                           <span className="text-xs font-black font-mono text-[#091E26] dark:text-white">
-                            R$ {Math.round(p.pixSem)} <span className="text-slate-400">|</span> ☕ {Math.round(p.pixCom1)}
+                            <span className={stopSellSem ? "line-through text-rose-600/75" : ""}>R$ {Math.round(p.pixSem)}</span>
+                            {" "}<span className="text-slate-400">|</span>{" "}
+                            <span className={stopSellCom ? "line-through text-rose-600/75" : ""}>☕ {Math.round(p.pixCom1)}</span>
                           </span>
                         </div>
                         <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 px-2.5 py-1.5 border border-slate-200/70 dark:border-slate-700/60">
                           <span className="text-[10px] font-bold text-slate-500 block">🏨 B1 Genius</span>
-                          <span className="text-xs font-black font-mono text-[#0F3D4C] dark:text-[#E5C98B]">
+                          <span className={`text-xs font-black font-mono ${stopSellSem ? "line-through text-rose-600/75" : "text-[#0F3D4C] dark:text-[#E5C98B]"}`}>
                             R$ {Math.round(p.b1Gen15)} <span className="text-[10px] font-normal text-slate-400">({Math.round(p.b1Rack)})</span>
                           </span>
                         </div>
                         <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 px-2.5 py-1.5 border border-slate-200/70 dark:border-slate-700/60">
                           <span className="text-[10px] font-bold text-slate-500 block">☕ B2 Com Café</span>
-                          <span className="text-xs font-black font-mono text-[#091E26] dark:text-white">
+                          <span className={`text-xs font-black font-mono ${stopSellCom ? "line-through text-rose-600/75" : "text-[#091E26] dark:text-white"}`}>
                             R$ {Math.round(p.b2Com1)} <span className="text-[10px] font-normal text-slate-400">/ 2H {Math.round(p.b2Com2)}</span>
                           </span>
                         </div>
                         <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 px-2.5 py-1.5 border border-slate-200/70 dark:border-slate-700/60">
                           <span className="text-[10px] font-bold text-slate-500 block">🏠 Airbnb</span>
                           <span className="text-xs font-black font-mono text-rose-700 dark:text-rose-300">
-                            R$ {Math.round(p.airSem)} <span className="text-slate-400">|</span> ☕ {Math.round(p.airCom1)}
+                            <span className={stopSellSem ? "line-through opacity-60" : ""}>R$ {Math.round(p.airSem)}</span>
+                            {" "}<span className="text-slate-400">|</span>{" "}
+                            <span className={stopSellCom ? "line-through opacity-60" : ""}>☕ {Math.round(p.airCom1)}</span>
                           </span>
                         </div>
                       </div>
@@ -5388,7 +5583,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
             </Card>
 
             {/* Card 5: Regras e Restrições Operacionais de Venda (ARI / WBP) */}
-            <RestrictionsTab />
+            <RestrictionsTab onUpdated={() => loadCalendarData({ silent: true })} />
 
             {/* Ações de Salvamento e Padrões */}
             <div className="flex items-center justify-between pt-2">
@@ -5526,6 +5721,99 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                   Number(String(singleComCafeInput).replace(",", ".")) || editingCell.comCafePixBase
                 )}
 
+                {/* Controle Rápido de Disponibilidade (Stop-Sell por Plano — Site Direto + WhatsApp + Channex) */}
+                {!editingCell.flatId && (
+                  <div className="rounded-xl border border-[#C5A059]/45 bg-[#091E26]/[0.03] dark:bg-[#091E26]/60 p-3 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <Lock className="w-3.5 h-3.5 text-[#C5A059]" aria-hidden="true" />
+                        <span className="text-xs font-extrabold text-[#091E26] dark:text-white">
+                          Disponibilidade de Vendas neste Dia
+                        </span>
+                      </div>
+                      <span className="text-[10.5px] font-semibold text-slate-500 dark:text-slate-400">
+                        Site Direto · WhatsApp/Sofia · Channex
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div
+                        className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 transition-colors ${
+                          singleStopSellSemCafe
+                            ? "border-rose-300 bg-rose-50/90 dark:bg-rose-950/35 dark:border-rose-800/70"
+                            : "border-emerald-200 bg-emerald-50/60 dark:bg-emerald-950/25 dark:border-emerald-800/60"
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <Label htmlFor="single-stop-sell-sem-cafe" className="text-xs font-extrabold text-[#091E26] dark:text-white block cursor-pointer">
+                            Sem Café
+                          </Label>
+                          <span className={`text-[10.5px] font-bold flex items-center gap-1 ${singleStopSellSemCafe ? "text-rose-700 dark:text-rose-300" : "text-emerald-700 dark:text-emerald-300"}`}>
+                            {singleStopSellSemCafe ? (
+                              <>
+                                <Ban className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                Fechado (Stop-Sell)
+                              </>
+                            ) : (
+                              <>
+                                <Unlock className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                Aberto p/ vendas
+                              </>
+                            )}
+                          </span>
+                        </div>
+                        <Switch
+                          id="single-stop-sell-sem-cafe"
+                          checked={!singleStopSellSemCafe}
+                          onCheckedChange={open => setSingleStopSellSemCafe(!open)}
+                          aria-label="Alternar vendas do plano Sem Café neste dia"
+                        />
+                      </div>
+
+                      <div
+                        className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 transition-colors ${
+                          singleStopSellComCafe
+                            ? "border-rose-300 bg-rose-50/90 dark:bg-rose-950/35 dark:border-rose-800/70"
+                            : "border-emerald-200 bg-emerald-50/60 dark:bg-emerald-950/25 dark:border-emerald-800/60"
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <Label htmlFor="single-stop-sell-com-cafe" className="text-xs font-extrabold text-[#091E26] dark:text-white block cursor-pointer">
+                            ☕ Com Café
+                          </Label>
+                          <span className={`text-[10.5px] font-bold flex items-center gap-1 ${singleStopSellComCafe ? "text-rose-700 dark:text-rose-300" : "text-emerald-700 dark:text-emerald-300"}`}>
+                            {singleStopSellComCafe ? (
+                              <>
+                                <Ban className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                Fechado (Stop-Sell)
+                              </>
+                            ) : (
+                              <>
+                                <Unlock className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                Aberto p/ vendas
+                              </>
+                            )}
+                          </span>
+                        </div>
+                        <Switch
+                          id="single-stop-sell-com-cafe"
+                          checked={!singleStopSellComCafe}
+                          onCheckedChange={open => setSingleStopSellComCafe(!open)}
+                          aria-label="Alternar vendas do plano Com Café neste dia"
+                        />
+                      </div>
+                    </div>
+                    {Number(editingCell.roomBlocksCount || 0) > 0 && (
+                      <div className="text-[11px] font-semibold text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 rounded-lg px-2.5 py-1.5">
+                        Bloqueios físicos no PMS nesta data: <strong>{editingCell.roomBlocksCount} flat(s)</strong>
+                        {editingCell.roomBlockFlatNumbers && editingCell.roomBlockFlatNumbers.length > 0
+                          ? ` (${editingCell.roomBlockFlatNumbers.map(n => `Flat ${n}`).join(", ")})`
+                          : ""}
+                        . Já descontados do inventário livre.
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div className="space-y-1.5">
                   <Label htmlFor="single-override-reason" className="text-xs font-bold">
                     Motivo / Etiqueta (opcional)
@@ -5567,11 +5855,11 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                     type="button"
                     size="sm"
                     onClick={handleSaveSingleOverride}
-                    disabled={saving || batchSyncing}
+                    disabled={saving || batchSyncing || singleStopSellSaving}
                     className="min-h-[44px] sm:min-h-[38px] px-5 bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/45 font-extrabold text-xs rounded-xl gap-1.5"
                   >
                     <Save className="w-3.5 h-3.5 text-[#E5C98B]" aria-hidden="true" />
-                    <span>Salvar &amp; Sincronizar</span>
+                    <span>{singleStopSellSaving ? "Sincronizando..." : "Salvar & Sincronizar"}</span>
                   </Button>
                 </div>
               </DialogFooter>

@@ -460,6 +460,8 @@ import {
   notifyPmsMutation,
   getWbpRestrictionsState,
   resolveRestrictions,
+  evaluateStayPlanStopSell,
+  summarizeActiveStopSellRanges,
   buildChannexAvailabilityValues,
   buildChannexRestrictionsValues,
   buildOtaFeeSyncSchedule
@@ -3763,7 +3765,9 @@ app.get("/api/wbp/ari/status", (req, res) => {
 app.get("/api/wbp/restrictions", (req, res) => {
   try {
     const state = getWbpRestrictionsState(db);
-    res.json({ success: true, restrictions: state });
+    const fromDate = req.query.fromDate ? String(req.query.fromDate).slice(0, 10) : getTodayStr();
+    const activeStopSellRanges = summarizeActiveStopSellRanges(db, { fromDate });
+    res.json({ success: true, restrictions: state, activeStopSellRanges });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -3936,9 +3940,18 @@ app.post("/api/wbp/restrictions", (req, res) => {
         const targetPlans = pId === "all" ? ["sem_cafe", "com_cafe"] : [pId];
         const targetOverrides = applyRate ? getTariffOverrides() : null;
         const hasRestrictionPatch = Object.keys(rulePayload).length > 0;
+        const allowedWeekdays = Array.isArray(rule.weekdays) && rule.weekdays.length > 0
+          ? new Set(rule.weekdays.map((d) => Number(d)).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6))
+          : null;
+        const matchedDates = [];
 
         while (!isNaN(cur.getTime()) && !isNaN(end.getTime()) && cur <= end) {
+          if (allowedWeekdays && allowedWeekdays.size > 0 && !allowedWeekdays.has(cur.getUTCDay())) {
+            cur.setUTCDate(cur.getUTCDate() + 1);
+            continue;
+          }
           const dStr = cur.toISOString().substring(0, 10);
+          matchedDates.push(dStr);
           if (hasRestrictionPatch) {
             if (pId === "all") {
               state.overrides[dStr] = { ...(state.overrides[dStr] || {}), ...rulePayload, date: dStr, planId: "all" };
@@ -3989,15 +4002,17 @@ app.post("/api/wbp/restrictions", (req, res) => {
           db.tariffOverrides = targetOverrides;
         }
 
-        if (channexFields.length > 0) {
+        if (channexFields.length > 0 && matchedDates.length > 0) {
+          const effStart = matchedDates[0];
+          const effEnd = matchedDates[matchedDates.length - 1];
           restrictionSegments.push({
-            startDate: startStr,
-            endDate: endStr,
+            startDate: effStart,
+            endDate: effEnd,
             planIds: targetPlans,
             fields: channexFields
           });
-          if (!overallMinDate || startStr < overallMinDate) overallMinDate = startStr;
-          if (!overallMaxDate || endStr > overallMaxDate) overallMaxDate = endStr;
+          if (!overallMinDate || effStart < overallMinDate) overallMinDate = effStart;
+          if (!overallMaxDate || effEnd > overallMaxDate) overallMaxDate = effEnd;
         }
       }
     };
@@ -4047,7 +4062,8 @@ app.post("/api/wbp/restrictions", (req, res) => {
         });
       }
     } catch (_) {}
-    res.json({ success: true, restrictions: state, syncScheduled });
+    const activeStopSellRanges = summarizeActiveStopSellRanges(db, { fromDate: getTodayStr() });
+    res.json({ success: true, restrictions: state, activeStopSellRanges, syncScheduled });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -45308,19 +45324,29 @@ app.get("/api/reservations/availability", (req, res) => {
     const twinCutoffHourAvail = Number(tarSettingsAvail.twinCutoffHour ?? bedCfg.cutoffHour ?? 11);
     const cutoffTime = `${String(twinCutoffHourAvail).padStart(2, "0")}:00`;
 
-    const allFlats = (db.flats || []).filter(f => !f.status || f.status !== "manutencao_bloqueada");
+    const allFlats = (db.flats || []).filter(
+      f => f && f.isActive !== false && f.status !== "manutencao_bloqueada" && f.maintenanceStatus !== "em_manutencao"
+    );
 
-    // Verifica flats ocupados no período (reservas ativas e holds provisórios)
+    // Verifica flats ocupados no período (reservas ativas, holds provisórios, roomBlocks e OS impeditivas)
     const nowMs = Date.now();
     const occupiedFlatIds = new Set();
+    const INACTIVE_AVAIL_STATUSES = new Set([
+      "cancelada", "cancelado", "cancelled", "expirada", "expired", "completed", "checked_out", "finalizada", "concluida", "checkout", "no_show"
+    ]);
+    const markFlatBusy = (flatNum, flatId) => {
+      if (flatNum != null && String(flatNum).trim() !== "") occupiedFlatIds.add(String(flatNum).trim());
+      if (flatId != null && String(flatId).trim() !== "") occupiedFlatIds.add(String(flatId).trim());
+    };
     (db.reservations || []).forEach(r => {
-      if (r.status === "cancelada" || r.status === "CANCELLED" || r.status === "expirada") return;
+      const rSt = String(r.status || "").toLowerCase();
+      if (INACTIVE_AVAIL_STATUSES.has(rSt)) return;
+      if (r.checkoutDone === true || r.checkedOut === true || r.checkoutConfirmed === true || Boolean(r.actualCheckoutAt) || Boolean(r.checkoutAt)) return;
       if ((r.status === "pre_reserva" || r.status === "pendente") && r.expiresAt && new Date(r.expiresAt).getTime() < nowMs && r.paymentStatus !== "pago_total") {
         return;
       }
       if (r.checkinDate < checkout && r.checkoutDate > checkin) {
-        if (r.flatNumber != null) occupiedFlatIds.add(String(r.flatNumber));
-        if (r.flatId != null) occupiedFlatIds.add(String(r.flatId));
+        markFlatBusy(r.flatNumber, r.flatId);
       }
       if (r.pendingModification && (r.pendingModification.status === "pending" || r.pendingModification.status === "pending_payment")) {
         if (!r.pendingModification.expiresAt || new Date(r.pendingModification.expiresAt).getTime() >= nowMs) {
@@ -45329,18 +45355,43 @@ app.get("/api/reservations/availability", (req, res) => {
           const pHoldFlatNum = r.pendingModification.newFlatNumber || r.pendingModification.proposedFlatNumber;
           const pHoldFlatId = r.pendingModification.newFlatId || r.pendingModification.proposedFlatId;
           if (pHoldIn && pHoldOut && pHoldIn < checkout && pHoldOut > checkin) {
-            if (pHoldFlatNum != null) occupiedFlatIds.add(String(pHoldFlatNum));
-            if (pHoldFlatId != null) occupiedFlatIds.add(String(pHoldFlatId));
+            markFlatBusy(pHoldFlatNum, pHoldFlatId);
           }
+        }
+      }
+    });
+    (db.roomBlocks || []).forEach(b => {
+      if (!b) return;
+      const bStart = String(b.startDate || "").slice(0, 10);
+      const bEnd = String(b.endDate || "").slice(0, 10);
+      if (bStart && bEnd && bStart < checkout && bEnd > checkin) {
+        markFlatBusy(b.flatNumber, b.flatId);
+      }
+    });
+    (db.serviceOrders || []).forEach(order => {
+      if (!order || order.status !== "active") return;
+      const orderFlats = Array.isArray(order.flats) ? order.flats : [];
+      for (const oflat of orderFlats) {
+        if (!oflat || oflat.blockDismissed) continue;
+        const oStatus = oflat.status || "in_progress";
+        if (oStatus !== "in_progress" && oStatus !== "active" && !(oStatus === "pending" && (order.blockFlats || order.interdictFlats))) {
+          continue;
+        }
+        const oStart = String(oflat.startedAt || order.startedAt || order.createdAt || "").slice(0, 10);
+        const oEnd = String(oflat.estimatedFinishAt || order.estimatedFinishAt || "").slice(0, 10);
+        if (oStart && oStart < checkout && (!oEnd || oEnd > checkin)) {
+          markFlatBusy(oflat.flatNumber, oflat.flatId);
         }
       }
     });
 
     const availableFlats = allFlats.filter(f => !occupiedFlatIds.has(String(f.number)) && !occupiedFlatIds.has(String(f.id)));
-    const totalAvailable = availableFlats.length;
+    const physicalAvailableTotal = availableFlats.length;
+    const stopSellStatus = evaluateStayPlanStopSell(db, String(checkin), String(checkout));
+    const totalAvailable = stopSellStatus.allPlansClosed ? 0 : physicalAvailableTotal;
 
     // Flats disponíveis que suportam 2 camas de solteiro (lendo fonte canônica flat.tags / flat.bedType)
-    const availableTwinFlats = availableFlats.filter(f => isFlatConvertibleTwin(f));
+    const availableTwinFlats = stopSellStatus.allPlansClosed ? [] : availableFlats.filter(f => isFlatConvertibleTwin(f));
     const twinAvailableCount = availableTwinFlats.length;
 
     // Validação de horário limite para o mesmo dia (sempre em America/Sao_Paulo)
@@ -45376,19 +45427,57 @@ app.get("/api/reservations/availability", (req, res) => {
       }
     }
 
-    const activeReservations = (db.reservations || []).filter(r => r.status !== "cancelada");
+    const activeReservations = (db.reservations || []).filter(r => {
+      const rSt = String(r.status || "").toLowerCase();
+      if (INACTIVE_AVAIL_STATUSES.has(rSt)) return false;
+      if (r.checkoutDone === true || r.checkedOut === true || r.checkoutConfirmed === true || Boolean(r.actualCheckoutAt) || Boolean(r.checkoutAt)) return false;
+      if ((r.status === "pre_reserva" || r.status === "pendente") && r.expiresAt && new Date(r.expiresAt).getTime() < nowMs && r.paymentStatus !== "pago_total") return false;
+      return true;
+    });
     const dailyAvailability = requestedNights.map(d => {
-      const occupiedOnDate = new Set(
-        activeReservations
-          .filter(r => r.checkinDate <= d && r.checkoutDate > d)
-          .map(r => String(r.flatNumber || r.flatId))
-      );
-      const availableCount = allFlats.filter(
+      const occupiedOnDate = new Set();
+      activeReservations.forEach(r => {
+        if (r.checkinDate <= d && r.checkoutDate > d) {
+          if (r.flatNumber != null) occupiedOnDate.add(String(r.flatNumber));
+          if (r.flatId != null) occupiedOnDate.add(String(r.flatId));
+        }
+      });
+      (db.roomBlocks || []).forEach(b => {
+        if (!b) return;
+        const bStart = String(b.startDate || "").slice(0, 10);
+        const bEnd = String(b.endDate || "").slice(0, 10);
+        if (bStart && bEnd && bStart <= d && bEnd > d) {
+          if (b.flatNumber != null) occupiedOnDate.add(String(b.flatNumber));
+          if (b.flatId != null) occupiedOnDate.add(String(b.flatId));
+        }
+      });
+      (db.serviceOrders || []).forEach(order => {
+        if (!order || order.status !== "active") return;
+        const orderFlats = Array.isArray(order.flats) ? order.flats : [];
+        for (const oflat of orderFlats) {
+          if (!oflat || oflat.blockDismissed) continue;
+          const oStatus = oflat.status || "in_progress";
+          if (oStatus !== "in_progress" && oStatus !== "active" && !(oStatus === "pending" && (order.blockFlats || order.interdictFlats))) continue;
+          const oStart = String(oflat.startedAt || order.startedAt || order.createdAt || "").slice(0, 10);
+          const oEnd = String(oflat.estimatedFinishAt || order.estimatedFinishAt || "").slice(0, 10);
+          if (oStart && oStart <= d && (!oEnd || oEnd > d)) {
+            if (oflat.flatNumber != null) occupiedOnDate.add(String(oflat.flatNumber));
+            if (oflat.flatId != null) occupiedOnDate.add(String(oflat.flatId));
+          }
+        }
+      });
+      const semClosedDay = Boolean(resolveRestrictions(db, d, "sem_cafe").close);
+      const comClosedDay = Boolean(resolveRestrictions(db, d, "com_cafe").close);
+      const physicalCount = allFlats.filter(
         f => !occupiedOnDate.has(String(f.number)) && !occupiedOnDate.has(String(f.id))
       ).length;
+      const availableCount = semClosedDay && comClosedDay ? 0 : physicalCount;
       return {
         date: d,
-        availableFlats: availableCount
+        availableFlats: availableCount,
+        physicalAvailableFlats: physicalCount,
+        stopSellSemCafe: semClosedDay,
+        stopSellComCafe: comClosedDay
       };
     });
 
@@ -45417,13 +45506,33 @@ app.get("/api/reservations/availability", (req, res) => {
     });
 
     res.json({
-      available: totalAvailable > 0,
+      available: totalAvailable > 0 && !stopSellStatus.allPlansClosed,
       totalAvailableFlats: totalAvailable,
+      physicalAvailableFlats: physicalAvailableTotal,
       totalFlatsCount: allFlats.length,
       dailyAvailability,
       minAvailableOnAnyDate,
       hasLowAvailability,
       twinAvailableCount,
+      planRestrictions: {
+        with_breakfast: {
+          closed: stopSellStatus.withBreakfastClosed,
+          available: stopSellStatus.withBreakfastAvailable && physicalAvailableTotal > 0,
+          blockedDates: stopSellStatus.comCafeBlockedDates,
+          reason: stopSellStatus.withBreakfastClosed
+            ? "Plano Com Café da Manhã indisponível para as datas selecionadas."
+            : null
+        },
+        room_only: {
+          closed: stopSellStatus.roomOnlyClosed,
+          available: stopSellStatus.roomOnlyAvailable && physicalAvailableTotal > 0,
+          blockedDates: stopSellStatus.semCafeBlockedDates,
+          reason: stopSellStatus.roomOnlyClosed
+            ? "Plano Sem Café indisponível para as datas selecionadas."
+            : null
+        },
+        allPlansClosed: stopSellStatus.allPlansClosed
+      },
       allowTwinBeds: Boolean(bedCfg.allowTwinBeds && allowTwinForDates && twinAvailableCount > 0),
       twinCutoffReached,
       twinCutoffMessage: twinCutoffReached
@@ -45469,14 +45578,20 @@ app.get("/api/reservations/availability", (req, res) => {
           dailyRate1Guest: quoteSampleWithBf1.avgDailyRatePerFlat,
           dailyRate2Guests: quoteSampleWithBf2.avgDailyRatePerFlat,
           cleaningFeeEnabled: false,
-          cleaningFeeAmount: 0
+          cleaningFeeAmount: 0,
+          stopSell: stopSellStatus.withBreakfastClosed,
+          available: stopSellStatus.withBreakfastAvailable && physicalAvailableTotal > 0,
+          blockedDates: stopSellStatus.comCafeBlockedDates
         },
         room_only: {
           ...DEFAULT_SITE_CONFIG.ratePlans.room_only,
           ...(siteCfg.ratePlans?.room_only || {}),
           dailyRate: quoteSampleRoomOnly.avgDailyRatePerFlat,
           cleaningFeeEnabled: siteCfg.ratePlans?.room_only?.cleaningFeeEnabled !== false && Number(tarSettingsAvail.cleaningFeeNet ?? siteCfg.ratePlans?.room_only?.cleaningFeeAmount ?? 50) > 0,
-          cleaningFeeAmount: Number(tarSettingsAvail.cleaningFeeNet ?? siteCfg.ratePlans?.room_only?.cleaningFeeAmount ?? 50)
+          cleaningFeeAmount: Number(tarSettingsAvail.cleaningFeeNet ?? siteCfg.ratePlans?.room_only?.cleaningFeeAmount ?? 50),
+          stopSell: stopSellStatus.roomOnlyClosed,
+          available: stopSellStatus.roomOnlyAvailable && physicalAvailableTotal > 0,
+          blockedDates: stopSellStatus.semCafeBlockedDates
         }
       },
       pricing: {
@@ -47854,7 +47969,9 @@ async function handleDirectBookingMultiFlatPackage(req, res) {
   const bNowPkg = getBrasiliaNow();
   const isExtraBedEnabledDirect = Boolean(siteCfg.extraBedConfig?.enabled);
   const maxAllowedAdults = isExtraBedEnabledDirect ? 3 : 2;
-  const allFlats = (db.flats || []).filter((f) => !f.status || f.status !== "manutencao_bloqueada");
+  const allFlats = (db.flats || []).filter(
+    (f) => f && f.isActive !== false && f.status !== "manutencao_bloqueada" && f.maintenanceStatus !== "em_manutencao"
+  );
   const nowMs = Date.now();
 
   // Trava de Restrição Cadastral Ativa (Frigobar Inadimplente Etapa >= 1) em Pacotes Multi-Flat do Site
@@ -47904,13 +48021,18 @@ async function handleDirectBookingMultiFlatPackage(req, res) {
   const isOccupiedOnWindow = (flatObj, winIn, winOut, batchAllocations) => {
     const fNumStr = String(flatObj.number);
     const fIdStr = String(flatObj.id);
+    const INACTIVE_PKG_ST = new Set([
+      "cancelada", "cancelado", "cancelled", "expirada", "expired", "completed", "checked_out", "finalizada", "concluida", "checkout", "no_show"
+    ]);
     for (const prev of batchAllocations) {
       if (String(prev.flat.id) === fIdStr && winIn < prev.checkoutDate && winOut > prev.checkinDate) {
         return true;
       }
     }
     for (const r of db.reservations || []) {
-      if (!r || r.status === "cancelada" || r.status === "CANCELLED" || r.status === "expirada") continue;
+      const rSt = String(r?.status || "").toLowerCase();
+      if (!r || INACTIVE_PKG_ST.has(rSt)) continue;
+      if (r.checkoutDone === true || r.checkedOut === true || r.checkoutConfirmed === true || Boolean(r.actualCheckoutAt) || Boolean(r.checkoutAt)) continue;
       if ((r.status === "pre_reserva" || r.status === "pendente") && r.expiresAt && new Date(r.expiresAt).getTime() < nowMs && r.paymentStatus !== "pago_total") {
         continue;
       }
@@ -47927,6 +48049,26 @@ async function handleDirectBookingMultiFlatPackage(req, res) {
             if (String(pHoldFlatNum) === fNumStr || String(pHoldFlatId) === fIdStr) return true;
           }
         }
+      }
+    }
+    for (const b of db.roomBlocks || []) {
+      if (!b) continue;
+      if (String(b.flatNumber) !== fNumStr && String(b.flatId) !== fIdStr) continue;
+      const bStart = String(b.startDate || "").slice(0, 10);
+      const bEnd = String(b.endDate || "").slice(0, 10);
+      if (bStart && bEnd && bStart < winOut && bEnd > winIn) return true;
+    }
+    for (const order of db.serviceOrders || []) {
+      if (!order || order.status !== "active") continue;
+      const orderFlats = Array.isArray(order.flats) ? order.flats : [];
+      for (const oflat of orderFlats) {
+        if (!oflat || oflat.blockDismissed) continue;
+        const oStatus = oflat.status || "in_progress";
+        if (oStatus !== "in_progress" && oStatus !== "active" && !(oStatus === "pending" && (order.blockFlats || order.interdictFlats))) continue;
+        if (String(oflat.flatNumber) !== fNumStr && String(oflat.flatId) !== fIdStr) continue;
+        const oStart = String(oflat.startedAt || order.startedAt || order.createdAt || "").slice(0, 10);
+        const oEnd = String(oflat.estimatedFinishAt || order.estimatedFinishAt || "").slice(0, 10);
+        if (oStart && oStart < winOut && (!oEnd || oEnd > winIn)) return true;
       }
     }
     return false;
@@ -48036,6 +48178,25 @@ async function handleDirectBookingMultiFlatPackage(req, res) {
     if (isTwin && rIn === bNowPkg.date && bNowPkg.timeStr >= twinCutoffTimePkg) {
       return res.status(400).json({
         error: `Para reservas no mesmo dia, a montagem com 2 camas de solteiro precisa ser solicitada até as ${twinCutoffTimePkg} (horário de Brasília).`
+      });
+    }
+
+    const rWithBfCheck =
+      room.includeBreakfast !== undefined
+        ? Boolean(room.includeBreakfast)
+        : (room.ratePlan || body.ratePlan || "with_breakfast") === "with_breakfast";
+    const pkgStopSell = evaluateStayPlanStopSell(db, rIn, rOut);
+    if (pkgStopSell.isPlanClosed(rWithBfCheck ? "with_breakfast" : "room_only")) {
+      const blockedLabel = rWithBfCheck ? "Com Café da Manhã" : "Sem Café";
+      const altAvail = rWithBfCheck ? pkgStopSell.roomOnlyAvailable : pkgStopSell.withBreakfastAvailable;
+      return res.status(400).json({
+        code: "PLAN_STOP_SELL_BLOCKED",
+        blockedPlan: rWithBfCheck ? "with_breakfast" : "room_only",
+        blockedDates: rWithBfCheck ? pkgStopSell.comCafeBlockedDates : pkgStopSell.semCafeBlockedDates,
+        alternativePlanAvailable: altAvail,
+        error: altAvail
+          ? `O plano ${blockedLabel} está fechado para o período ${rIn} a ${rOut} (Flat ${i + 1}). Selecione o plano ${rWithBfCheck ? "Sem Café" : "Com Café"} para concluir a reserva.`
+          : `As vendas estão fechadas para o período ${rIn} a ${rOut} (Flat ${i + 1}). Escolha outras datas.`
       });
     }
 
@@ -48761,18 +48922,45 @@ app.post("/api/reservations/direct-booking", async (req, res) => {
     const cutoffDirectTimeResolved = `${String(twinCutoffHourDirect).padStart(2, "0")}:00`;
     const isDirectRoomTwin = (rm) => Boolean(rm && (rm.bedType === "twin" || rm.bedType === "two_single" || rm.bedType === "solteiro_duplo" || rm.twoSingleBeds === true));
 
-    // 1. Busca todos os flats vagos no período
-    const allFlats = (db.flats || []).filter(f => !f.status || f.status !== "manutencao_bloqueada");
+    // 0. Trava de Stop-Sell por plano no período selecionado (Site Direto sincronizado com /tarifas e Channex)
+    const isWithBfPreCheck = ratePlan === "with_breakfast" || Boolean(req.body.includeBreakfast);
+    const directStopSell = evaluateStayPlanStopSell(db, checkinDate, checkoutDate);
+    if (directStopSell.isPlanClosed(isWithBfPreCheck ? "with_breakfast" : "room_only")) {
+      const blockedLabel = isWithBfPreCheck ? "Com Café da Manhã" : "Sem Café";
+      const altAvail = isWithBfPreCheck ? directStopSell.roomOnlyAvailable : directStopSell.withBreakfastAvailable;
+      return res.status(400).json({
+        code: "PLAN_STOP_SELL_BLOCKED",
+        blockedPlan: isWithBfPreCheck ? "with_breakfast" : "room_only",
+        blockedDates: isWithBfPreCheck ? directStopSell.comCafeBlockedDates : directStopSell.semCafeBlockedDates,
+        alternativePlanAvailable: altAvail,
+        error: altAvail
+          ? `O plano ${blockedLabel} está temporariamente fechado para as datas selecionadas. Selecione o plano ${isWithBfPreCheck ? "Sem Café" : "Com Café"} para continuar.`
+          : "As vendas estão temporariamente fechadas para as datas selecionadas. Por favor, escolha outro período."
+      });
+    }
+
+    // 1. Busca todos os flats vagos no período (respeitando reservas, holds, roomBlocks e OS impeditivas)
+    const allFlats = (db.flats || []).filter(
+      f => f && f.isActive !== false && f.status !== "manutencao_bloqueada" && f.maintenanceStatus !== "em_manutencao"
+    );
     const nowMs = Date.now();
     const occupiedFlatNumbers = new Set();
+    const INACTIVE_DIRECT_ST = new Set([
+      "cancelada", "cancelado", "cancelled", "expirada", "expired", "completed", "checked_out", "finalizada", "concluida", "checkout", "no_show"
+    ]);
+    const markDirectFlatBusy = (flatNum, flatId) => {
+      if (flatNum != null && String(flatNum).trim() !== "") occupiedFlatNumbers.add(String(flatNum).trim());
+      if (flatId != null && String(flatId).trim() !== "") occupiedFlatNumbers.add(String(flatId).trim());
+    };
     (db.reservations || []).forEach(r => {
-      if (r.status === "cancelada" || r.status === "CANCELLED" || r.status === "expirada") return;
+      const rSt = String(r.status || "").toLowerCase();
+      if (INACTIVE_DIRECT_ST.has(rSt)) return;
+      if (r.checkoutDone === true || r.checkedOut === true || r.checkoutConfirmed === true || Boolean(r.actualCheckoutAt) || Boolean(r.checkoutAt)) return;
       if ((r.status === "pre_reserva" || r.status === "pendente") && r.expiresAt && new Date(r.expiresAt).getTime() < nowMs && r.paymentStatus !== "pago_total") {
         return;
       }
       if (r.checkinDate < checkoutDate && r.checkoutDate > checkinDate) {
-        if (r.flatNumber != null) occupiedFlatNumbers.add(String(r.flatNumber));
-        if (r.flatId != null) occupiedFlatNumbers.add(String(r.flatId));
+        markDirectFlatBusy(r.flatNumber, r.flatId);
       }
       if (r.pendingModification && (r.pendingModification.status === "pending" || r.pendingModification.status === "pending_payment")) {
         if (!r.pendingModification.expiresAt || new Date(r.pendingModification.expiresAt).getTime() >= nowMs) {
@@ -48781,9 +48969,30 @@ app.post("/api/reservations/direct-booking", async (req, res) => {
           const pHoldFlatNum = r.pendingModification.newFlatNumber || r.pendingModification.proposedFlatNumber;
           const pHoldFlatId = r.pendingModification.newFlatId || r.pendingModification.proposedFlatId;
           if (pHoldIn && pHoldOut && pHoldIn < checkoutDate && pHoldOut > checkinDate) {
-            if (pHoldFlatNum != null) occupiedFlatNumbers.add(String(pHoldFlatNum));
-            if (pHoldFlatId != null) occupiedFlatNumbers.add(String(pHoldFlatId));
+            markDirectFlatBusy(pHoldFlatNum, pHoldFlatId);
           }
+        }
+      }
+    });
+    (db.roomBlocks || []).forEach(b => {
+      if (!b) return;
+      const bStart = String(b.startDate || "").slice(0, 10);
+      const bEnd = String(b.endDate || "").slice(0, 10);
+      if (bStart && bEnd && bStart < checkoutDate && bEnd > checkinDate) {
+        markDirectFlatBusy(b.flatNumber, b.flatId);
+      }
+    });
+    (db.serviceOrders || []).forEach(order => {
+      if (!order || order.status !== "active") return;
+      const orderFlats = Array.isArray(order.flats) ? order.flats : [];
+      for (const oflat of orderFlats) {
+        if (!oflat || oflat.blockDismissed) continue;
+        const oStatus = oflat.status || "in_progress";
+        if (oStatus !== "in_progress" && oStatus !== "active" && !(oStatus === "pending" && (order.blockFlats || order.interdictFlats))) continue;
+        const oStart = String(oflat.startedAt || order.startedAt || order.createdAt || "").slice(0, 10);
+        const oEnd = String(oflat.estimatedFinishAt || order.estimatedFinishAt || "").slice(0, 10);
+        if (oStart && oStart < checkoutDate && (!oEnd || oEnd > checkinDate)) {
+          markDirectFlatBusy(oflat.flatNumber, oflat.flatId);
         }
       }
     });
@@ -92471,6 +92680,22 @@ app.get("/api/tariffs/calendar", (req, res) => {
       freeTwin = Number(catAvail.twin ?? 0);
     } catch (_) {}
 
+    const semRestr = resolveRestrictions(db, dayStr, "sem_cafe");
+    const comRestr = resolveRestrictions(db, dayStr, "com_cafe");
+    const stopSellSemCafe = Boolean(semRestr.close);
+    const stopSellComCafe = Boolean(comRestr.close);
+    const stopSellAll = stopSellSemCafe && stopSellComCafe;
+    const dayRoomBlockFlats = Array.from(
+      new Set(
+        (db.roomBlocks || [])
+          .filter(b => b && String(b.startDate || "").slice(0, 10) <= dayStr && String(b.endDate || "").slice(0, 10) > dayStr)
+          .map(b => String(b.flatNumber || b.flatId || "").trim())
+          .filter(Boolean)
+      )
+    );
+    const airbnbBufferThreshold = Number(tarSettings.airbnbComCafeStopSellThreshold ?? 2);
+    const airbnbComCafeAutoClosed = Boolean(airbnbBufferThreshold > 0 && freeTotal <= airbnbBufferThreshold);
+
     days.push({
       date: dayStr,
       day,
@@ -92488,6 +92713,18 @@ app.get("/api/tariffs/calendar", (req, res) => {
       freeQueen,
       freeTwin,
       totalUnits: canonicalTotalUnits,
+      stopSellSemCafe,
+      stopSellComCafe,
+      stopSellAll,
+      ctaSemCafe: Boolean(semRestr.closearr),
+      ctaComCafe: Boolean(comRestr.closearr),
+      ctdSemCafe: Boolean(semRestr.closedep),
+      ctdComCafe: Boolean(comRestr.closedep),
+      minStaySemCafe: Number(semRestr.min_stay_arrival ?? semRestr.min_los ?? 1),
+      minStayComCafe: Number(comRestr.min_stay_arrival ?? comRestr.min_los ?? 1),
+      roomBlocksCount: dayRoomBlockFlats.length,
+      roomBlockFlatNumbers: dayRoomBlockFlats,
+      airbnbComCafeAutoClosed,
       channelQuotes: {
         directSemCafe: ratePixSemCafe,
         directComCafe1: ratePixComCafe1,
@@ -92518,6 +92755,20 @@ app.get("/api/tariffs/calendar", (req, res) => {
   const monthIdx0 = m - 1;
   const seasonInfo = resolveSeasonalityInfo(wbpState.seasonalityOverrides, monthIdx0);
   const sebraeBaseRate = calculateSebraeSustainableRate(monthIdx0);
+  const todayIsoCal = getTodayStr();
+  const activeStopSellRanges = summarizeActiveStopSellRanges(db, { fromDate: todayIsoCal });
+  const activeRoomBlocks = (db.roomBlocks || [])
+    .filter(b => b && String(b.endDate || "").slice(0, 10) > todayIsoCal)
+    .map(b => ({
+      id: b.id,
+      flatId: b.flatId,
+      flatNumber: String(b.flatNumber || b.flatId || ""),
+      startDate: String(b.startDate || "").slice(0, 10),
+      endDate: String(b.endDate || "").slice(0, 10),
+      reason: b.reason || "Bloqueio",
+      notes: b.notes || ""
+    }))
+    .sort((a, b) => a.startDate.localeCompare(b.startDate));
 
   res.json({
     success: true,
@@ -92536,6 +92787,8 @@ app.get("/api/tariffs/calendar", (req, res) => {
     seasonName: seasonInfo.season || "Média",
     settings: tarSettings,
     comCafeOverrides: tarSettings.comCafeOverrides || {},
+    activeStopSellRanges,
+    activeRoomBlocks,
     days,
     flats,
     overrides: getTariffOverrides()
@@ -93540,28 +93793,53 @@ app.get("/api/bot-actions/availability", verifyBotActionPermission("checkAvailab
         if (b.flatNumber != null) busyFlatSet.add(String(b.flatNumber));
       }
     });
+    (db.serviceOrders || []).forEach(order => {
+      if (!order || order.status !== "active") return;
+      const orderFlats = Array.isArray(order.flats) ? order.flats : [];
+      for (const oflat of orderFlats) {
+        if (!oflat || oflat.blockDismissed) continue;
+        const oStatus = oflat.status || "in_progress";
+        if (oStatus !== "in_progress" && oStatus !== "active" && !(oStatus === "pending" && (order.blockFlats || order.interdictFlats))) continue;
+        const oStart = String(oflat.startedAt || order.startedAt || order.createdAt || "").slice(0, 10);
+        const oEnd = String(oflat.estimatedFinishAt || order.estimatedFinishAt || "").slice(0, 10);
+        if (oStart && oStart < outDate && (!oEnd || oEnd > inDate)) {
+          if (oflat.flatId != null) busyFlatSet.add(String(oflat.flatId));
+          if (oflat.flatNumber != null) busyFlatSet.add(String(oflat.flatNumber));
+        }
+      }
+    });
 
     // 3. Unidades Habitacionais Disponíveis (ordenadas numericamente por número do flat)
-    const allFlats = (db.flats || []).filter(f => !f.status || f.status !== "manutencao_bloqueada");
+    const allFlats = (db.flats || []).filter(
+      f => f && f.isActive !== false && f.status !== "manutencao_bloqueada" && f.maintenanceStatus !== "em_manutencao"
+    );
     const siteCfg = db.siteConfig || DEFAULT_SITE_CONFIG;
     const maxCapacity = (siteCfg?.extraBedConfig?.enabled) ? (siteCfg.extraBedConfig.maxGuests || 3) : 2;
+    const botStopSell = evaluateStayPlanStopSell(db, inDate, outDate);
 
-    const availableFlats = allFlats
-      .filter(f => {
-        const isBusy = busyFlatSet.has(String(f.id)) || busyFlatSet.has(String(f.number));
-        if (isBusy) return false;
-        if (guests > maxCapacity) return false;
-        return true;
-      })
-      .sort((a, b) => (Number(a.number) || 0) - (Number(b.number) || 0));
+    const availableFlats = botStopSell.allPlansClosed
+      ? []
+      : allFlats
+          .filter(f => {
+            const isBusy = busyFlatSet.has(String(f.id)) || busyFlatSet.has(String(f.number));
+            if (isBusy) return false;
+            if (guests > maxCapacity) return false;
+            return true;
+          })
+          .sort((a, b) => (Number(a.number) || 0) - (Number(b.number) || 0));
 
     res.json({
       success: true,
-      available: availableFlats.length > 0,
+      available: availableFlats.length > 0 && !botStopSell.allPlansClosed,
       totalAvailable: availableFlats.length,
       checkIn: inDate,
       checkOut: outDate,
       guests,
+      planRestrictions: {
+        with_breakfast: { closed: botStopSell.withBreakfastClosed, available: botStopSell.withBreakfastAvailable && availableFlats.length > 0, blockedDates: botStopSell.comCafeBlockedDates },
+        room_only: { closed: botStopSell.roomOnlyClosed, available: botStopSell.roomOnlyAvailable && availableFlats.length > 0, blockedDates: botStopSell.semCafeBlockedDates },
+        allPlansClosed: botStopSell.allPlansClosed
+      },
       flats: availableFlats.map(f => {
         const info = getFlatAmenitiesInfo(f);
         return {
@@ -93616,6 +93894,18 @@ app.post("/api/bot-actions/quote", verifyBotActionPermission("calculateQuote"), 
       return res.status(400).json({
         error: "MAX_STAY_EXCEEDED",
         message: "O período máximo para cotação automatizada é de 90 noites."
+      });
+    }
+
+    const quoteStopSell = evaluateStayPlanStopSell(db, inDate, outDate);
+    if (quoteStopSell.isPlanClosed(ratePlan)) {
+      const isCom = ratePlan === "with_breakfast" || ratePlan === "com_cafe";
+      return res.status(409).json({
+        error: "PLAN_STOP_SELL_BLOCKED",
+        blockedPlan: isCom ? "with_breakfast" : "room_only",
+        blockedDates: isCom ? quoteStopSell.comCafeBlockedDates : quoteStopSell.semCafeBlockedDates,
+        alternativePlanAvailable: isCom ? quoteStopSell.roomOnlyAvailable : quoteStopSell.withBreakfastAvailable,
+        message: `O plano ${isCom ? "Com Café da Manhã" : "Sem Café"} está bloqueado (Stop-Sell) no período de ${inDate} a ${outDate}.`
       });
     }
 
@@ -93805,6 +94095,19 @@ app.post("/api/bot-actions/pre-reserve", verifyBotActionPermission("createPreRes
       return res.status(409).json({
         error: "FLAT_UNAVAILABLE",
         message: `O Flat ${flat.number} possui bloqueio de manutenção para o período selecionado.`
+      });
+    }
+
+    const requestedPreRatePlan = req.body.ratePlan || (req.body.includeBreakfast ? "with_breakfast" : "room_only");
+    const preStopSell = evaluateStayPlanStopSell(db, inDate, outDate);
+    if (preStopSell.isPlanClosed(requestedPreRatePlan)) {
+      const isCom = requestedPreRatePlan === "with_breakfast" || requestedPreRatePlan === "com_cafe";
+      return res.status(409).json({
+        error: "PLAN_STOP_SELL_BLOCKED",
+        blockedPlan: isCom ? "with_breakfast" : "room_only",
+        blockedDates: isCom ? preStopSell.comCafeBlockedDates : preStopSell.semCafeBlockedDates,
+        alternativePlanAvailable: isCom ? preStopSell.roomOnlyAvailable : preStopSell.withBreakfastAvailable,
+        message: `O plano ${isCom ? "Com Café da Manhã" : "Sem Café"} está fechado (Stop-Sell) para o período de ${inDate} a ${outDate}.`
       });
     }
 

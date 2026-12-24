@@ -131,6 +131,8 @@ const FunnelStaySummaryCard = memo(function FunnelStaySummaryCard({
   selectedDailyRate,
   otaSelectedDailyRate,
   onToggleRatePlan,
+  canToggleRatePlan = true,
+  planRestrictionNote = null,
 }: {
   checkin: string
   checkout: string
@@ -139,6 +141,8 @@ const FunnelStaySummaryCard = memo(function FunnelStaySummaryCard({
   selectedDailyRate: number
   otaSelectedDailyRate?: number
   onToggleRatePlan: () => void
+  canToggleRatePlan?: boolean
+  planRestrictionNote?: string | null
 }) {
   const [breakfastZoomOpen, setBreakfastZoomOpen] = useState(false)
 
@@ -232,16 +236,22 @@ const FunnelStaySummaryCard = memo(function FunnelStaySummaryCard({
           </div>
         </div>
 
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          onClick={onToggleRatePlan}
-          className="min-h-[44px] sm:h-8 px-3 text-xs font-bold rounded-xl border-slate-200 dark:border-slate-700 text-[#0F3D4C] dark:text-[#E5C98B] hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0 self-start sm:self-auto gap-1.5 transition-all"
-        >
-          <RefreshCw className="w-3.5 h-3.5 text-[#0F3D4C]" />
-          <span>Trocar para {ratePlan === "with_breakfast" ? "Sem Café" : "Com Café"}</span>
-        </Button>
+        {canToggleRatePlan ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={onToggleRatePlan}
+            className="min-h-[44px] sm:h-8 px-3 text-xs font-bold rounded-xl border-slate-200 dark:border-slate-700 text-[#0F3D4C] dark:text-[#E5C98B] hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0 self-start sm:self-auto gap-1.5 transition-all"
+          >
+            <RefreshCw className="w-3.5 h-3.5 text-[#0F3D4C]" aria-hidden="true" />
+            <span>Trocar para {ratePlan === "with_breakfast" ? "Sem Café" : "Com Café"}</span>
+          </Button>
+        ) : (
+          <span className="text-[11px] font-semibold text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 px-2.5 py-1 rounded-lg shrink-0">
+            {planRestrictionNote || "Único plano disponível nestas datas"}
+          </span>
+        )}
       </div>
 
       <Dialog open={breakfastZoomOpen} onOpenChange={setBreakfastZoomOpen}>
@@ -307,6 +317,8 @@ const FunnelRoomConfigList = memo(function FunnelRoomConfigList({
   allowTwinBeds = true,
   twinDisabledReason,
   allowThirdGuest = false,
+  withBreakfastClosed = false,
+  roomOnlyClosed = false,
   addRoom,
   removeRoom,
   updateRoom,
@@ -327,6 +339,8 @@ const FunnelRoomConfigList = memo(function FunnelRoomConfigList({
   allowTwinBeds?: boolean
   twinDisabledReason?: string | null
   allowThirdGuest?: boolean
+  withBreakfastClosed?: boolean
+  roomOnlyClosed?: boolean
   addRoom: () => void
   removeRoom: (id: number) => void
   updateRoom: (id: number, field: string, value: any) => void
@@ -476,8 +490,12 @@ const FunnelRoomConfigList = memo(function FunnelRoomConfigList({
                       className="w-full min-h-[44px] sm:min-h-[36px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-base sm:text-xs font-bold text-slate-900 dark:text-slate-100"
                     >
                       <option value="">Seguir plano geral ({ratePlan === "with_breakfast" ? "Com Café" : "Sem Café"})</option>
-                      <option value="with_breakfast">Com Café da Manhã</option>
-                      <option value="room_only">Sem Café (Só Hospedagem)</option>
+                      <option value="with_breakfast" disabled={withBreakfastClosed}>
+                        {withBreakfastClosed ? "Com Café da Manhã (Indisponível nestas datas)" : "Com Café da Manhã"}
+                      </option>
+                      <option value="room_only" disabled={roomOnlyClosed}>
+                        {roomOnlyClosed ? "Sem Café (Indisponível nestas datas)" : "Sem Café (Só Hospedagem)"}
+                      </option>
                     </select>
                   </div>
                 )}
@@ -1300,6 +1318,12 @@ export function BookingFunnelModal({
   }, [availabilityData, open, checkin, checkout])
 
   const activeAvailability = availabilityData || internalAvailability
+  const isWithBreakfastClosedFunnel = Boolean(activeAvailability?.planRestrictions?.with_breakfast?.closed)
+  const isRoomOnlyClosedFunnel = Boolean(activeAvailability?.planRestrictions?.room_only?.closed)
+  const canToggleRatePlanFunnel = !(
+    (ratePlan === "with_breakfast" && isRoomOnlyClosedFunnel) ||
+    (ratePlan === "room_only" && isWithBreakfastClosedFunnel)
+  )
   const minAvailable = typeof activeAvailability?.minAvailableOnAnyDate === "number"
     ? activeAvailability.minAvailableOnAnyDate
     : (typeof activeAvailability?.totalAvailableFlats === "number" ? activeAvailability.totalAvailableFlats : null)
@@ -1824,7 +1848,10 @@ export function BookingFunnelModal({
   )
 
   const handleToggleRatePlan = useStableCallback(() => {
-    setRatePlan(ratePlan === "with_breakfast" ? "room_only" : "with_breakfast")
+    const nextPlan = ratePlan === "with_breakfast" ? "room_only" : "with_breakfast"
+    if (nextPlan === "with_breakfast" && isWithBreakfastClosedFunnel) return
+    if (nextPlan === "room_only" && isRoomOnlyClosedFunnel) return
+    setRatePlan(nextPlan)
   })
 
   const stableAddRoom = useStableCallback(addRoom)
@@ -2634,6 +2661,14 @@ export function BookingFunnelModal({
               selectedDailyRate={selectedDailyRate}
               otaSelectedDailyRate={otaSelectedDailyRate}
               onToggleRatePlan={handleToggleRatePlan}
+              canToggleRatePlan={canToggleRatePlanFunnel}
+              planRestrictionNote={
+                isWithBreakfastClosedFunnel
+                  ? "Com Café indisponível nestas datas"
+                  : isRoomOnlyClosedFunnel
+                    ? "Sem Café indisponível nestas datas"
+                    : null
+              }
             />
 
             {/* Configuração de Camas & Lotação por Flat */}
@@ -2654,6 +2689,8 @@ export function BookingFunnelModal({
               allowTwinBeds={isTwinAvailable}
               twinDisabledReason={twinDisabledReason}
               allowThirdGuest={allowThirdGuest}
+              withBreakfastClosed={isWithBreakfastClosedFunnel}
+              roomOnlyClosed={isRoomOnlyClosedFunnel}
               addRoom={stableAddRoom}
               removeRoom={stableRemoveRoom}
               updateRoom={stableUpdateRoom}
